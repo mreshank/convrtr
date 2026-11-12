@@ -1,3 +1,5 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+import type { Contact } from "resend";
 import { Resend } from "resend";
 
 let resendSingleton: Resend | null = null;
@@ -128,4 +130,113 @@ export function mailLayout(params: {
 <hr style="border:none;border-top:1px solid #ddd;margin:24px 0 12px;" />
 <div style="font-size:11px;color:#666;">${escapeHtml(footer)}<br/>convrtr · https://convrtr.mreshank.com</div>
 </div></body></html>`;
+}
+
+export const SITE_ORIGIN = "https://convrtr.mreshank.com";
+
+/**
+ * Unsubscribe links carry an HMAC of the address so nobody can unsubscribe
+ * someone else by editing the query string. The key is UNSUBSCRIBE_SECRET
+ * when set; otherwise it derives from RESEND_API_KEY, which every mail path
+ * already requires (rotating that key invalidates outstanding links, which
+ * then fall back to the "write to the maintainer" page).
+ */
+function unsubscribeKey(): string | null {
+	return process.env.UNSUBSCRIBE_SECRET || process.env.RESEND_API_KEY || null;
+}
+
+export function unsubscribeToken(email: string): string | null {
+	const key = unsubscribeKey();
+	if (!key) return null;
+	return createHmac("sha256", key)
+		.update(`unsubscribe:v1:${email.trim().toLowerCase()}`)
+		.digest("base64url");
+}
+
+export function verifyUnsubscribeToken(email: string, token: unknown): boolean {
+	if (typeof token !== "string" || token.length === 0) return false;
+	const expected = unsubscribeToken(email);
+	if (!expected) return false;
+	const a = Buffer.from(token);
+	const b = Buffer.from(expected);
+	return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export function unsubscribeUrl(email: string): string {
+	const normalized = email.trim().toLowerCase();
+	const token = unsubscribeToken(normalized) ?? "";
+	return `${SITE_ORIGIN}/api/unsubscribe?email=${encodeURIComponent(normalized)}&token=${encodeURIComponent(token)}`;
+}
+
+/** RFC 2369 / RFC 8058 headers so mail clients offer one-click unsubscribe. */
+export function listUnsubscribeHeaders(email: string): Record<string, string> {
+	return {
+		"List-Unsubscribe": `<${unsubscribeUrl(email)}>`,
+		"List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+	};
+}
+
+/** Chrome extension ids are 32 characters drawn from a-p. */
+const EXTENSION_ORIGIN = /^chrome-extension:\/\/[a-p]{32}$/;
+
+/**
+ * The extension's pages run on a chrome-extension:// origin and post to the
+ * public site's functions cross-origin, which needs CORS (JSON bodies also
+ * trigger a preflight). Returns true when it fully answered a preflight.
+ */
+export function applyExtensionCors(
+	req: {
+		method?: string;
+		headers?: Record<string, string | string[] | undefined>;
+	},
+	res: {
+		setHeader: (k: string, v: string) => unknown;
+		status: (code: number) => { end: () => unknown };
+	},
+): boolean {
+	const origin = req.headers?.origin;
+	if (typeof origin === "string" && EXTENSION_ORIGIN.test(origin)) {
+		res.setHeader("Access-Control-Allow-Origin", origin);
+		res.setHeader("Vary", "Origin");
+		res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+		res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
+		res.setHeader("Access-Control-Max-Age", "86400");
+	}
+	if (req.method === "OPTIONS") {
+		res.status(204).end();
+		return true;
+	}
+	return false;
+}
+
+type ResendLike = Pick<Resend, "contacts">;
+
+export type AudienceListResult =
+	| { contacts: Contact[]; error?: undefined }
+	| {
+			contacts?: undefined;
+			error: { name?: string; statusCode?: number | null; message?: string };
+	  };
+
+/** Every contact in the audience, following Resend's `after` cursor. */
+export async function listAudienceContacts(
+	resend: ResendLike,
+	audienceId: string,
+): Promise<AudienceListResult> {
+	const contacts: Contact[] = [];
+	let after: string | undefined;
+	// 100 pages of 100 is far beyond this list's size; the bound only stops
+	// a misbehaving cursor from looping forever.
+	for (let page = 0; page < 100; page++) {
+		const { data, error } = await resend.contacts.list(
+			after ? { audienceId, limit: 100, after } : { audienceId, limit: 100 },
+		);
+		if (error) return { error };
+		const batch = data?.data ?? [];
+		contacts.push(...batch);
+		if (!data?.has_more || batch.length === 0) break;
+		after = batch[batch.length - 1]?.id;
+		if (!after) break;
+	}
+	return { contacts };
 }

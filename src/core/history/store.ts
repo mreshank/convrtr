@@ -3,6 +3,9 @@ import type { ConversionHistoryRecord, HistoryStats } from "./types";
 const STORAGE_KEY = "convrtr_conversion_history_v1";
 export const DEFAULT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 export const EXTENDED_RETENTION_MS = 90 * 24 * 60 * 60 * 1000; // 90 days for logged in users
+const RETENTION_TIER_KEY = "convrtr_history_retention_tier_v1";
+
+export type RetentionTier = "default" | "extended";
 
 function getStorage(): Storage | null {
 	if (typeof window === "undefined") return null;
@@ -14,10 +17,49 @@ function getStorage(): Storage | null {
 }
 
 /**
+ * Records which retention window applies on this device. Signing in sets
+ * "extended" (see `RetentionTierSync`). Every read and write prunes, and the
+ * converters call `addHistoryRecord` without knowing who is signed in, so
+ * the tier must live here: before this, every write pruned at 30 days and
+ * deleted the 31-90 day records the history page promised to keep.
+ */
+export function setRetentionTier(tier: RetentionTier): void {
+	const storage = getStorage();
+	if (!storage) return;
+	try {
+		if (tier === "extended") {
+			storage.setItem(RETENTION_TIER_KEY, "extended");
+		} else {
+			storage.removeItem(RETENTION_TIER_KEY);
+		}
+	} catch {
+		// Storage unavailable; the default window applies.
+	}
+}
+
+export function getRetentionTier(): RetentionTier {
+	const storage = getStorage();
+	if (!storage) return "default";
+	try {
+		return storage.getItem(RETENTION_TIER_KEY) === "extended"
+			? "extended"
+			: "default";
+	} catch {
+		return "default";
+	}
+}
+
+export function currentRetentionMs(): number {
+	return getRetentionTier() === "extended"
+		? EXTENDED_RETENTION_MS
+		: DEFAULT_RETENTION_MS;
+}
+
+/**
  * Returns all saved conversion history records, pruned to the retention period.
  */
 export function getHistory(
-	retentionMs: number = DEFAULT_RETENTION_MS,
+	retentionMs: number = currentRetentionMs(),
 ): ConversionHistoryRecord[] {
 	const storage = getStorage();
 	if (!storage) return [];
@@ -45,7 +87,7 @@ export function addHistoryRecord(
 		id?: string;
 		timestamp?: number;
 	},
-	retentionMs: number = DEFAULT_RETENTION_MS,
+	retentionMs: number = currentRetentionMs(),
 ): ConversionHistoryRecord {
 	const storage = getStorage();
 	const newRecord: ConversionHistoryRecord = {

@@ -8,19 +8,41 @@
  *   ticket generator. Visible, opt-in, carries whatever they typed.
  * - `auto`: filed silently on every conversion failure by the instrument
  *   (`MasterConverterClient`, `ToolClient`). The visitor sees nothing change
- *   -- no prompt, no delay, no extra UI -- while the failure's full
- *   telemetry lands here and (subject to a per-signature cooldown) in the
- *   admin inbox via `/api/send`.
+ *   -- no prompt, no delay, no extra UI -- while every failure lands here
+ *   and in the admin inbox via `/api/send`. Nothing is throttled or dropped:
+ *   failures that arrive together are delivered together as one digest.
  *
- * Privacy: tickets carry file *metadata* (name, size, extension) -- never
- * bytes, never content. That matches `core/history` records, which already
- * persist `inputName`, and the `/api/send` contract, which accepts JSON
- * metadata only.
+ * Tickets carry file *metadata* (name, size, extension) -- never bytes,
+ * never content. What leaves the device passes through `maskPii` first, so
+ * emails, phone/card/ID numbers, IPs, account names in paths and URL
+ * secrets are masked; the local copy in this browser is left as recorded.
  */
+
+import { isExtensionContext } from "@/lib/api-base";
+import {
+	deliverToMaintainer,
+	enqueueSubmission,
+	type FormPayload,
+	removeQueuedSubmission,
+} from "@/lib/form-dispatch";
+import { maskPii, maskPiiDeep } from "@/lib/pii-mask";
 
 export type TicketOrigin = "auto" | "user";
 export type TicketSource = "website" | "extension";
-export type TicketEmailStatus = "sent" | "throttled" | "failed" | "local-only";
+/**
+ * - `sent`: the maintainer inbox confirmed receipt.
+ * - `throttled`: legacy only. Earlier builds skipped repeat alerts within an
+ *   hour; records with this status may still exist in a browser.
+ * - `queued`: delivery failed; saved for automatic retry.
+ * - `failed`: delivery failed and could not be saved for retry.
+ * - `local-only`: never sent (recorded on this device only).
+ */
+export type TicketEmailStatus =
+	| "sent"
+	| "throttled"
+	| "queued"
+	| "failed"
+	| "local-only";
 
 /** Everything an admin needs to reproduce a failure without the file. */
 export interface FailureTelemetry {
@@ -68,14 +90,24 @@ export interface SupportTicket {
 }
 
 const STORE_KEY = "convrtr_support_tickets_v1";
-const COOLDOWN_KEY = "convrtr_auto_ticket_cooldown_v1";
+/** Written by earlier builds' hourly cooldown; removed on first use. */
+const LEGACY_COOLDOWN_KEY = "convrtr_auto_ticket_cooldown_v1";
 const STAGED_KEY = "convrtr_staged_error_report_v1";
 /** Local queue cap: failures are frequent, admin attention is not. */
 const MAX_STORED = 200;
-/** One admin email per failure signature per hour; the local queue still
- * records every occurrence, so throttling mail never loses signal. */
-const EMAIL_COOLDOWN_MS = 60 * 60 * 1000;
-const EMAIL_TIMEOUT_MS = 4000;
+/**
+ * Failures that arrive while a report is in flight are gathered and sent
+ * together. The spacing keeps a large failing batch under `/api/send`'s
+ * 10-per-minute limit (shared with the visitor's own forms) and the Resend
+ * quota, without dropping a single failure.
+ */
+const DIGEST_SPACING_MS = 6500;
+/** Below `/api/send`'s 20000-character diagnostics limit. */
+const DIGEST_MAX_CHARS = 16000;
+/** Below `/api/send`'s 8000-character message limit. */
+const DIGEST_MESSAGE_MAX = 7500;
+/** How long an in-flight send owns its queued copy before retries may. */
+const SEND_OWNERSHIP_MS = 30_000;
 
 function storage(): Storage | null {
 	if (typeof window === "undefined") return null;
@@ -88,15 +120,6 @@ function storage(): Storage | null {
 
 function makeId(prefix: string): string {
 	return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-}
-
-/** Failure signature for email cooldown: same tool + code + step = same bug. */
-function signatureOf(t: FailureTelemetry): string {
-	return [
-		t.toolIds.join(">") || t.operation || "unknown",
-		t.errorCode,
-		t.failedStepIndex ?? "-",
-	].join("|");
 }
 
 export function getTickets(): SupportTicket[] {
@@ -140,33 +163,6 @@ export function clearTickets(): void {
 	}
 }
 
-function cooldownHit(signature: string): boolean {
-	const store = storage();
-	if (!store) return false;
-	try {
-		const raw = store.getItem(COOLDOWN_KEY);
-		if (!raw) return false;
-		const map = JSON.parse(raw) as Record<string, number>;
-		const last = map[signature];
-		return typeof last === "number" && Date.now() - last < EMAIL_COOLDOWN_MS;
-	} catch {
-		return false;
-	}
-}
-
-function markCooldown(signature: string): void {
-	const store = storage();
-	if (!store) return;
-	try {
-		const raw = store.getItem(COOLDOWN_KEY);
-		const map = raw ? (JSON.parse(raw) as Record<string, number>) : {};
-		map[signature] = Date.now();
-		store.setItem(COOLDOWN_KEY, JSON.stringify(map));
-	} catch {
-		// Unavailable storage.
-	}
-}
-
 export function buildAutoTicketMarkdown(ticket: SupportTicket): string {
 	const t = ticket.telemetry;
 	const lines = [
@@ -199,50 +195,195 @@ export function buildAutoTicketMarkdown(ticket: SupportTicket): string {
 	return lines.join("\n");
 }
 
-async function sendAdminAlert(
-	ticket: SupportTicket,
-): Promise<TicketEmailStatus> {
-	const signature = signatureOf(ticket.telemetry);
-	if (cooldownHit(signature)) return "throttled";
-	try {
-		const controller = new AbortController();
-		const timer = setTimeout(() => controller.abort(), EMAIL_TIMEOUT_MS);
-		let res: Response;
-		try {
-			res = await fetch("/api/send", {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({
-					type: "support_ticket",
-					topicOrCategory: "auto-failure",
-					subject: `[AUTO] ${ticket.telemetry.toolIds.join(" > ") || ticket.telemetry.operation || "unknown"} — ${ticket.telemetry.errorCode}`,
-					message: ticket.summary,
-					diagnosticReportMarkdown: buildAutoTicketMarkdown(ticket),
-				}),
-				signal: controller.signal,
-			});
-		} finally {
-			clearTimeout(timer);
-		}
-		if (!res.ok) return "failed";
-		markCooldown(signature);
-		return "sent";
-	} catch {
-		// Static preview without /api/*, offline, or mail unconfigured --
-		// the local queue below is the fallback, never an error.
-		return "local-only";
+function failureLabel(t: FailureTelemetry): string {
+	return `${t.toolIds.join(" > ") || t.operation || "unknown"} — ${t.errorCode}`;
+}
+
+/** The copy of a ticket that may leave the device. */
+function maskedForReport(ticket: SupportTicket): SupportTicket {
+	return {
+		...ticket,
+		summary: maskPii(ticket.summary),
+		userMessage: ticket.userMessage ? maskPii(ticket.userMessage) : undefined,
+		telemetry: maskPiiDeep(ticket.telemetry),
+	};
+}
+
+/**
+ * One email for a group of failures. System diagnostics are usually
+ * identical across a session's failures, so they are printed once.
+ */
+export function buildAutoReportPayload(batch: SupportTicket[]): FormPayload {
+	const masked = batch.map(maskedForReport);
+	const systems = new Set(masked.map((t) => t.telemetry.systemMarkdown ?? ""));
+	const shared =
+		systems.size === 1 ? (masked[0]?.telemetry.systemMarkdown ?? "") : "";
+	const sections = masked.map((t) =>
+		buildAutoTicketMarkdown(
+			shared
+				? { ...t, telemetry: { ...t.telemetry, systemMarkdown: undefined } }
+				: t,
+		),
+	);
+	if (shared) {
+		sections.push(`## SYSTEM (shared by every failure above)\n${shared}`);
 	}
+	const labels = [...new Set(masked.map((t) => failureLabel(t.telemetry)))];
+	const subject =
+		masked.length === 1
+			? `[AUTO] ${labels[0]}`
+			: `[AUTO] ${masked.length} failures: ${labels.slice(0, 2).join("; ")}${labels.length > 2 ? ` +${labels.length - 2} more` : ""}`;
+	let message = masked.map((t) => `- ${t.summary}`).join("\n");
+	if (message.length > DIGEST_MESSAGE_MAX) {
+		message = `${message.slice(0, DIGEST_MESSAGE_MAX)}\n(list truncated; every failure is in the diagnostics below)`;
+	}
+	return {
+		type: "support_ticket",
+		topicOrCategory: "auto-failure",
+		subject,
+		message,
+		diagnosticReportMarkdown: sections.join("\n\n---\n\n"),
+	};
+}
+
+function patchStatus(ids: string[], status: TicketEmailStatus): void {
+	try {
+		const set = new Set(ids);
+		saveTickets(
+			getTickets().map((t) => (set.has(t.id) ? { ...t, email: status } : t)),
+		);
+	} catch {
+		// Store patch is best-effort.
+	}
+}
+
+let buffer: SupportTicket[] = [];
+let sending = false;
+let lastSendAt = 0;
+let spacingTimer: ReturnType<typeof setTimeout> | null = null;
+let exitHookBound = false;
+
+/** The largest group that fits one email, leaving the rest buffered. */
+function takeBatch(): SupportTicket[] {
+	const batch: SupportTicket[] = [];
+	let chars = 0;
+	while (buffer.length > 0) {
+		const next = buffer[0] as SupportTicket;
+		const size = buildAutoTicketMarkdown(next).length;
+		if (batch.length > 0 && chars + size > DIGEST_MAX_CHARS) break;
+		batch.push(next);
+		chars += size;
+		buffer.shift();
+	}
+	return batch;
+}
+
+/**
+ * Outbox delivery: the report is persisted to the retry queue first, then
+ * sent, then removed once the inbox confirms. Closing the tab mid-send
+ * leaves it queued for the next visit instead of losing it.
+ */
+async function deliverBatch(
+	batch: SupportTicket[],
+): Promise<TicketEmailStatus> {
+	const payload = buildAutoReportPayload(batch);
+	const queued = enqueueSubmission(payload, {
+		silent: true,
+		sendingForMs: SEND_OWNERSHIP_MS,
+	});
+	let delivered = false;
+	try {
+		delivered = await deliverToMaintainer(payload);
+	} catch {
+		delivered = false;
+	}
+	if (delivered) {
+		if (queued) removeQueuedSubmission(queued.queueId);
+		return "sent";
+	}
+	return queued ? "queued" : "failed";
+}
+
+/** Sends now if the spacing allows, otherwise once it does. */
+function schedulePump(): void {
+	if (sending || spacingTimer) return;
+	const wait = lastSendAt + DIGEST_SPACING_MS - Date.now();
+	if (wait <= 0) {
+		void pump();
+		return;
+	}
+	spacingTimer = setTimeout(() => {
+		spacingTimer = null;
+		void pump();
+	}, wait);
+}
+
+async function pump(): Promise<void> {
+	if (sending) return;
+	const batch = takeBatch();
+	if (batch.length === 0) return;
+	sending = true;
+	lastSendAt = Date.now();
+	try {
+		const status = await deliverBatch(batch);
+		patchStatus(
+			batch.map((t) => t.id),
+			status,
+		);
+	} finally {
+		sending = false;
+		if (buffer.length > 0) schedulePump();
+	}
+}
+
+/** On tab close, buffered failures go to the retry queue (sync storage). */
+function persistBufferOnExit(): void {
+	if (buffer.length === 0) return;
+	const pending = buffer;
+	buffer = [];
+	if (spacingTimer) {
+		clearTimeout(spacingTimer);
+		spacingTimer = null;
+	}
+	const queued = enqueueSubmission(buildAutoReportPayload(pending), {
+		silent: true,
+	});
+	patchStatus(
+		pending.map((t) => t.id),
+		queued ? "queued" : "failed",
+	);
+}
+
+function bindExitHook(): void {
+	if (exitHookBound || typeof window === "undefined") return;
+	exitHookBound = true;
+	try {
+		window.addEventListener("pagehide", persistBufferOnExit);
+		window.localStorage.removeItem(LEGACY_COOLDOWN_KEY);
+	} catch {
+		// Without the hook a tab closed mid-burst can drop buffered reports.
+	}
+}
+
+/** Test seam: settle module state between cases. */
+export function resetAutoReportStateForTests(): void {
+	buffer = [];
+	sending = false;
+	lastSendAt = 0;
+	if (spacingTimer) clearTimeout(spacingTimer);
+	spacingTimer = null;
 }
 
 /**
  * File an automatic ticket for a failed conversion. Never throws, never
  * touches the UI: the visitor's retry/dismiss flow continues untouched
- * while telemetry lands in the local queue and (cooldown permitting) the
- * admin inbox. Fire-and-forget -- callers must not await it.
+ * while the failure lands in the local queue and the admin inbox (every
+ * failure, grouped into digests when several arrive together).
+ * Fire-and-forget -- callers must not await it.
  */
 export function fileAutoTicket(
 	telemetry: FailureTelemetry,
-	source: TicketSource = "website",
+	source: TicketSource = isExtensionContext() ? "extension" : "website",
 ): SupportTicket | null {
 	try {
 		const ticket: SupportTicket = {
@@ -271,18 +412,9 @@ export function fileAutoTicket(
 			email: "local-only",
 		};
 		saveTickets([ticket, ...getTickets()]);
-		// Email resolves after the store write so the queue never depends
-		// on the network; status is patched in when it settles.
-		void sendAdminAlert(ticket).then((status) => {
-			try {
-				const tickets = getTickets().map((t) =>
-					t.id === ticket.id ? { ...t, email: status } : t,
-				);
-				saveTickets(tickets);
-			} catch {
-				// Store patch is best-effort.
-			}
-		});
+		bindExitHook();
+		buffer.push(ticket);
+		schedulePump();
 		return ticket;
 	} catch {
 		return null;
@@ -303,12 +435,13 @@ export function saveUserTicket(input: {
 			id: makeId("user"),
 			createdAt: Date.now(),
 			origin: "user",
-			source: input.source ?? "website",
+			source: input.source ?? (isExtensionContext() ? "extension" : "website"),
 			topic: input.topic,
 			summary: input.summary,
 			userMessage: input.userMessage,
 			telemetry: input.telemetry,
-			email: input.email ?? "sent",
+			// Only the caller knows whether delivery succeeded; never assume it.
+			email: input.email ?? "local-only",
 		};
 		saveTickets([ticket, ...getTickets()]);
 		return ticket;

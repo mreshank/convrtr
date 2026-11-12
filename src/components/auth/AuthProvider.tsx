@@ -4,6 +4,7 @@ import { ClerkProvider } from "@clerk/react";
 import type { ReactNode } from "react";
 import { AuthErrorBoundary } from "./AuthErrorBoundary";
 import { clerkAppearance } from "./clerk-theme";
+import { RetentionTierSync } from "./RetentionTierSync";
 
 const PUBLISHABLE_KEY = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
 
@@ -24,6 +25,7 @@ export function AuthProvider({ children }: Props) {
 				publishableKey={PUBLISHABLE_KEY}
 				appearance={clerkAppearance}
 			>
+				<RetentionTierSync />
 				{children}
 			</ClerkProvider>
 		</AuthErrorBoundary>

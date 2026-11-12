@@ -1,3 +1,5 @@
+import { apiUrl } from "@/lib/api-base";
+
 export interface FormPayload {
 	type: "feedback" | "contact" | "support_ticket";
 	name?: string;
@@ -13,6 +15,8 @@ export interface FormPayload {
 export interface DispatchResult {
 	success: boolean;
 	mode: "online_transmitted" | "offline_queued" | "failed";
+	/** True when an undelivered message was saved for automatic retry. */
+	queued: boolean;
 	mailtoUrl: string;
 	ticketMarkdown: string;
 	message: string;
@@ -49,6 +53,31 @@ async function postWithTimeout(
 	} finally {
 		if (timer) clearTimeout(timer);
 	}
+}
+
+/**
+ * Decides whether the fallback form service actually accepted a submission.
+ *
+ * `res.ok` alone is not enough: FormSubmit answers HTTP 200 with
+ * `{"success":"false", ...}` when it refuses a submission (for example a
+ * form not yet activated for this site). Trusting the status code told the
+ * user "TRANSMISSION SUCCESSFUL" while the message went nowhere and was
+ * never queued for retry. Only an explicit negative is treated as refusal,
+ * so an endpoint with a different (or empty) body still counts on `res.ok`.
+ */
+async function isAcceptedByFormService(res: Response): Promise<boolean> {
+	if (!res.ok) return false;
+	let body: unknown;
+	try {
+		body = await res.clone().json();
+	} catch {
+		return true;
+	}
+	if (!body || typeof body !== "object") return true;
+	const record = body as Record<string, unknown>;
+	if ("success" in record && String(record.success) !== "true") return false;
+	if ("ok" in record && String(record.ok) !== "true") return false;
+	return true;
 }
 
 /**
@@ -111,6 +140,94 @@ export function buildMailtoUrl(payload: FormPayload): string {
 }
 
 /**
+ * A submission waiting in this browser for delivery. `queueId` lets a flush
+ * remove exactly what it delivered, so items added meanwhile (by this tab or
+ * another) are never wiped.
+ */
+export interface QueuedSubmission extends FormPayload {
+	queueId: string;
+	queuedAt: string;
+	/** Automatic failure tickets: retried like everything else, but never
+	 * shown to the visitor, who did not knowingly submit anything. */
+	silent?: boolean;
+	/** Epoch ms until which a direct send owns this item; flushes skip it
+	 * meanwhile so the same item is not delivered twice. */
+	sendingUntil?: number;
+}
+
+/** Fired on `window` whenever the pending queue changes in this tab. */
+export const PENDING_QUEUE_EVENT = "convrtr:pending-queue-changed";
+/** Bound on stored items; text payloads only, so this is far below quota. */
+const MAX_QUEUED = 100;
+
+/**
+ * Builds the fallback form-service body from what the visitor actually
+ * provided. Absent fields are left out rather than filled with stand-ins
+ * ("convrtr user", "unspecified@convrtr.app", "none"), which made a missing
+ * reply address look like a real one and hid what was really submitted.
+ */
+function formServiceBody(
+	payload: FormPayload,
+	queuedAt?: string,
+): Record<string, unknown> {
+	const subject = payload.subject?.trim();
+	const body: Record<string, unknown> = {
+		_subject: `[convrtr ${queuedAt ? "QUEUED " : ""}${payload.type.toUpperCase()}] ${payload.topicOrCategory}${subject ? `: ${subject}` : ""}`,
+		type: payload.type,
+		category: payload.topicOrCategory,
+		message: payload.message,
+		submitted_at: new Date().toISOString(),
+	};
+	if (subject) body.subject = subject;
+	const name = payload.name?.trim();
+	if (name) body.name = name;
+	const email = payload.email?.trim();
+	if (email) {
+		body.email = email;
+		body._replyto = email;
+	}
+	if (payload.rating !== undefined) body.rating = payload.rating;
+	if (payload.recentError) body.recent_error = payload.recentError;
+	if (payload.diagnosticReportMarkdown) {
+		body.diagnostics = payload.diagnosticReportMarkdown;
+	}
+	if (queuedAt) body.queued_at = queuedAt;
+	return body;
+}
+
+async function deliverToFormService(
+	payload: FormPayload,
+	queuedAt?: string,
+): Promise<boolean> {
+	const endpoint = process.env.NEXT_PUBLIC_FORM_ENDPOINT || DEFAULT_ENDPOINT;
+	try {
+		const res = await postWithTimeout(endpoint, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "application/json",
+			},
+			body: JSON.stringify(formServiceBody(payload, queuedAt)),
+		});
+		return await isAcceptedByFormService(res);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * One delivery attempt: first-party Resend intake, then the form-service
+ * fallback. True only when one of them confirmed acceptance. Never throws.
+ */
+export async function deliverToMaintainer(
+	payload: FormPayload,
+	queuedAt?: string,
+): Promise<boolean> {
+	if (await postToResendIntake(payload)) return true;
+	return deliverToFormService(payload, queuedAt);
+}
+
+/**
  * Dispatches form data. If online, posts to form service. If offline or error occurs,
  * queues locally and returns pre-filled mailto and markdown fallback.
  */
@@ -121,26 +238,25 @@ export async function dispatchFormSubmission(
 	const mailtoUrl = buildMailtoUrl(payload);
 	const isOnline = typeof navigator !== "undefined" ? navigator.onLine : true;
 
-	// If offline, save directly to local queue
 	if (!isOnline) {
-		saveToPendingQueue(payload);
+		const queued = enqueueSubmission(payload) !== null;
 		return {
 			success: true,
 			mode: "offline_queued",
+			queued,
 			mailtoUrl,
 			ticketMarkdown,
-			message:
-				"DEVICE IS OFFLINE. Message recorded in local cache. You can dispatch via email or copy the ticket.",
+			message: queued
+				? "DEVICE IS OFFLINE. Message saved on this device and sent automatically when you reconnect. You can also send it by email or copy the ticket."
+				: "DEVICE IS OFFLINE AND THIS BROWSER BLOCKS LOCAL STORAGE. The message was not saved. Send it by email or copy the ticket.",
 		};
 	}
 
-	// 1. Primary: first-party Resend intake (same-origin JSON metadata only —
-	// never file bytes). Falls through silently when the static preview has
-	// no /api/* functions or the mail service is unconfigured.
-	if (await postToResendIntake(payload)) {
+	if (await deliverToMaintainer(payload)) {
 		return {
 			success: true,
 			mode: "online_transmitted",
+			queued: false,
 			mailtoUrl,
 			ticketMarkdown,
 			message:
@@ -148,169 +264,211 @@ export async function dispatchFormSubmission(
 		};
 	}
 
-	const endpoint = process.env.NEXT_PUBLIC_FORM_ENDPOINT || DEFAULT_ENDPOINT;
+	const queued = enqueueSubmission(payload) !== null;
+	return {
+		success: false,
+		mode: "failed",
+		queued,
+		mailtoUrl,
+		ticketMarkdown,
+		message: queued
+			? "DELIVERY FAILED. Message saved on this device and retried automatically. You can also send it by email or copy the ticket."
+			: "DELIVERY FAILED AND THIS BROWSER BLOCKS LOCAL STORAGE. The message was not saved. Send it by email or copy the ticket.",
+	};
+}
 
+function emitQueueChanged(): void {
+	if (typeof window === "undefined") return;
 	try {
-		const res = await postWithTimeout(endpoint, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Accept: "application/json",
-			},
-			body: JSON.stringify({
-				_subject: `[convrtr ${payload.type.toUpperCase()}] ${payload.topicOrCategory}`,
-				_replyto: payload.email || DEFAULT_RECEIVER_EMAIL,
-				name: payload.name || "convrtr user",
-				email: payload.email || "unspecified@convrtr.app",
-				category: payload.topicOrCategory,
-				rating: payload.rating,
-				message: payload.message,
-				recent_error: payload.recentError || "none",
-				diagnostics: payload.diagnosticReportMarkdown || "none",
-				submitted_at: new Date().toISOString(),
-			}),
-		});
-
-		if (res.ok) {
-			return {
-				success: true,
-				mode: "online_transmitted",
-				mailtoUrl,
-				ticketMarkdown,
-				message:
-					"TRANSMISSION SUCCESSFUL. Your message has been received by the project maintainer.",
-			};
-		}
-
-		// Fallback on server response error
-		saveToPendingQueue(payload);
-		return {
-			success: false,
-			mode: "failed",
-			mailtoUrl,
-			ticketMarkdown,
-			message:
-				"NETWORK ENDPOINT UNREACHABLE. Saved to local cache. Please use mail client or copy ticket.",
-		};
+		window.dispatchEvent(new Event(PENDING_QUEUE_EVENT));
 	} catch {
-		// Fallback on fetch/network rejection
-		saveToPendingQueue(payload);
-		return {
-			success: false,
-			mode: "failed",
-			mailtoUrl,
-			ticketMarkdown,
-			message:
-				"NETWORK DISPATCH FAILED. Saved to local cache. Please use mail client or copy ticket.",
-		};
+		// Event construction unavailable; listeners also watch `storage`.
 	}
 }
 
-export function getPendingQueue(): Array<FormPayload & { queuedAt: string }> {
+/** Reads the queue, giving pre-id items from older builds a stable id. */
+function readQueue(): QueuedSubmission[] {
 	if (typeof window === "undefined") return [];
 	try {
 		const raw = localStorage.getItem(LOCAL_STORAGE_QUEUE_KEY);
-		return raw ? JSON.parse(raw) : [];
+		const parsed: unknown = raw ? JSON.parse(raw) : [];
+		if (!Array.isArray(parsed)) return [];
+		return parsed
+			.filter(
+				(item): item is Partial<QueuedSubmission> =>
+					!!item && typeof item === "object",
+			)
+			.map((item, index) => ({
+				...(item as QueuedSubmission),
+				queueId:
+					typeof item.queueId === "string"
+						? item.queueId
+						: `legacy-${item.queuedAt ?? "unknown"}-${index}`,
+				queuedAt:
+					typeof item.queuedAt === "string"
+						? item.queuedAt
+						: new Date(0).toISOString(),
+			}));
 	} catch {
 		return [];
 	}
 }
 
-export async function flushPendingSubmissions(): Promise<{
-	flushedCount: number;
-	failedCount: number;
-}> {
-	if (typeof window === "undefined" || !navigator.onLine) {
-		return { flushedCount: 0, failedCount: 0 };
-	}
-	const queue = getPendingQueue();
-	if (queue.length === 0) {
-		return { flushedCount: 0, failedCount: 0 };
-	}
-
-	const endpoint = process.env.NEXT_PUBLIC_FORM_ENDPOINT || DEFAULT_ENDPOINT;
-	const remaining: Array<FormPayload & { queuedAt: string }> = [];
-	let flushedCount = 0;
-
-	for (const item of queue) {
-		// Queued items retry Resend first — same metadata-only contract.
-		if (await postToResendIntake(item)) {
-			flushedCount++;
-			continue;
-		}
-		try {
-			const res = await postWithTimeout(endpoint, {
-				method: "POST",
-				headers: {
-					"Content-Type": "application/json",
-					Accept: "application/json",
-				},
-				body: JSON.stringify({
-					_subject: `[convrtr QUEUED ${item.type.toUpperCase()}] ${item.topicOrCategory}`,
-					_replyto: item.email || DEFAULT_RECEIVER_EMAIL,
-					name: item.name || "convrtr user",
-					email: item.email || "unspecified@convrtr.app",
-					category: item.topicOrCategory,
-					rating: item.rating,
-					message: item.message,
-					recent_error: item.recentError || "none",
-					diagnostics: item.diagnosticReportMarkdown || "none",
-					queued_at: item.queuedAt,
-					submitted_at: new Date().toISOString(),
-				}),
-			});
-			if (res.ok) {
-				flushedCount++;
-			} else {
-				remaining.push(item);
-			}
-		} catch {
-			remaining.push(item);
-		}
-	}
-
+function writeQueue(list: QueuedSubmission[]): boolean {
+	if (typeof window === "undefined") return false;
 	try {
-		localStorage.setItem(LOCAL_STORAGE_QUEUE_KEY, JSON.stringify(remaining));
+		if (list.length === 0) {
+			localStorage.removeItem(LOCAL_STORAGE_QUEUE_KEY);
+		} else {
+			localStorage.setItem(LOCAL_STORAGE_QUEUE_KEY, JSON.stringify(list));
+		}
+		emitQueueChanged();
+		return true;
 	} catch {
-		// Ignore storage quota errors
+		return false;
 	}
-
-	return { flushedCount, failedCount: remaining.length };
 }
 
-function saveToPendingQueue(payload: FormPayload): void {
-	if (typeof window === "undefined") return;
-	try {
-		const raw = localStorage.getItem(LOCAL_STORAGE_QUEUE_KEY);
-		const list: Array<FormPayload & { queuedAt: string }> = raw
-			? JSON.parse(raw)
-			: [];
-		list.push({
-			...payload,
-			queuedAt: new Date().toISOString(),
-		});
-		localStorage.setItem(
-			LOCAL_STORAGE_QUEUE_KEY,
-			JSON.stringify(list.slice(-30)),
+/**
+ * Saves a submission for automatic retry. Returns the stored item, or null
+ * when storage is unavailable so callers can say the message was NOT saved.
+ */
+export function enqueueSubmission(
+	payload: FormPayload,
+	options: { silent?: boolean; sendingForMs?: number } = {},
+): QueuedSubmission | null {
+	if (typeof window === "undefined") return null;
+	const item: QueuedSubmission = {
+		...payload,
+		queueId: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+		queuedAt: new Date().toISOString(),
+		...(options.silent ? { silent: true } : {}),
+		...(options.sendingForMs
+			? { sendingUntil: Date.now() + options.sendingForMs }
+			: {}),
+	};
+	const list = [...readQueue(), item];
+	if (list.length > MAX_QUEUED) {
+		// Drop the oldest automatic tickets first; visitor-written messages
+		// are only dropped once nothing automatic is left to make room.
+		const overflow = list.length - MAX_QUEUED;
+		const silentIds = list
+			.filter((q) => q.silent && q.queueId !== item.queueId)
+			.slice(0, overflow)
+			.map((q) => q.queueId);
+		const trimmed = list.filter((q) => !silentIds.includes(q.queueId));
+		const stillOver = trimmed.length - MAX_QUEUED;
+		const kept = stillOver > 0 ? trimmed.slice(stillOver) : trimmed;
+		console.warn(
+			`[form-dispatch] pending queue full; dropped ${list.length - kept.length} oldest item(s)`,
 		);
-	} catch {
-		// Ignore storage quota errors
+		return writeQueue(kept) ? item : null;
 	}
+	return writeQueue(list) ? item : null;
+}
+
+/** Removes one delivered item (outbox pattern: persist, send, then remove). */
+export function removeQueuedSubmission(queueId: string): void {
+	const list = readQueue();
+	const remaining = list.filter((q) => q.queueId !== queueId);
+	if (remaining.length !== list.length) writeQueue(remaining);
+}
+
+export function getPendingQueue(): QueuedSubmission[] {
+	return readQueue();
+}
+
+/** Items the visitor wrote themselves (excludes silent automatic tickets). */
+export function getVisiblePendingCount(): number {
+	return readQueue().filter((q) => !q.silent).length;
+}
+
+export interface FlushResult {
+	flushedCount: number;
+	/** Items still waiting after this flush (including any added meanwhile). */
+	failedCount: number;
+}
+
+let flushInFlight: Promise<FlushResult> | null = null;
+
+/**
+ * Retries every queued submission. Safe to call often: concurrent calls in
+ * one tab share a single run, and the Web Locks API (where available) keeps
+ * two tabs from delivering the same item twice.
+ */
+export function flushPendingSubmissions(): Promise<FlushResult> {
+	if (!flushInFlight) {
+		flushInFlight = runFlushWithLock().finally(() => {
+			flushInFlight = null;
+		});
+	}
+	return flushInFlight;
+}
+
+async function runFlushWithLock(): Promise<FlushResult> {
+	const locks =
+		typeof navigator !== "undefined"
+			? (navigator as Navigator & { locks?: LockManager }).locks
+			: undefined;
+	if (locks?.request) {
+		return locks.request(
+			"convrtr-pending-flush",
+			{ ifAvailable: true },
+			async (lock) =>
+				lock
+					? runFlush()
+					: { flushedCount: 0, failedCount: readQueue().length },
+		);
+	}
+	return runFlush();
+}
+
+async function runFlush(): Promise<FlushResult> {
+	if (typeof window === "undefined") {
+		return { flushedCount: 0, failedCount: 0 };
+	}
+	const snapshot = readQueue();
+	if (!navigator.onLine || snapshot.length === 0) {
+		return { flushedCount: 0, failedCount: snapshot.length };
+	}
+
+	const delivered = new Set<string>();
+	const now = Date.now();
+	for (const item of snapshot) {
+		// A direct send currently owns this item; leave it to that send.
+		if (item.sendingUntil && item.sendingUntil > now) continue;
+		const {
+			queueId,
+			queuedAt,
+			silent: _silent,
+			sendingUntil: _sendingUntil,
+			...payload
+		} = item;
+		if (await deliverToMaintainer(payload, queuedAt)) {
+			delivered.add(queueId);
+		}
+	}
+
+	// Re-read rather than writing the snapshot back: anything queued while
+	// this flush was running must survive it.
+	const remaining = readQueue().filter((q) => !delivered.has(q.queueId));
+	if (delivered.size > 0) writeQueue(remaining);
+	return { flushedCount: delivered.size, failedCount: remaining.length };
 }
 
 /**
  * Primary intake: first-party Resend endpoint (Vercel Function).
  *
- * Sends JSON metadata only — never file bytes. Returns true only on an
- * explicit 2xx; every other outcome (404 in static preview, 503 when the
- * mail service is unconfigured, timeout, offline) falls through so the
- * caller can try FormSubmit / local queue. Never throws.
+ * Sends JSON metadata only — never file bytes. Returns true only on a
+ * 2xx carrying `{ ok: true }`; every other outcome (404 in static preview,
+ * 503 when the mail service is unconfigured, timeout, offline) falls through
+ * so the caller can try the form service / local queue. Never throws.
  */
 async function postToResendIntake(payload: FormPayload): Promise<boolean> {
 	try {
 		if (typeof fetch === "undefined") return false;
 		const res = await postWithTimeout(
-			RESEND_ENDPOINT,
+			apiUrl(RESEND_ENDPOINT),
 			{
 				method: "POST",
 				headers: {
@@ -331,7 +489,14 @@ async function postToResendIntake(payload: FormPayload): Promise<boolean> {
 			},
 			8000,
 		);
-		return res.ok;
+		if (!res.ok) return false;
+		// The handler answers `{ ok: true }` only after Resend accepted the
+		// maintainer email. Requiring it means a host that serves a 200 HTML
+		// fallback for an undeployed function can't pass for a delivery.
+		const body = (await res.json().catch(() => null)) as {
+			ok?: unknown;
+		} | null;
+		return body?.ok === true;
 	} catch {
 		return false;
 	}

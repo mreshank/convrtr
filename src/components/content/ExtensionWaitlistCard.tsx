@@ -1,13 +1,10 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
 import { CardHeader } from "@/design/families/CardHeader";
 import { ArrowUpRight } from "@/design/primitives/ArrowUpRight";
-import { CountUp } from "@/design/primitives/CountUp";
 import { PillLink } from "@/design/primitives/PillLink";
 import { CHROME_EXTENSION_URL } from "@/lib/site";
-import { getSubscriptionStats } from "@/lib/subscriptions";
 import Radar from "./Radar";
 import { SubscribeForm } from "./SubscribeForm";
 
@@ -52,17 +49,6 @@ const CHANNELS = [
 ];
 
 export function ExtensionWaitlistCard() {
-	const [subCount, setSubCount] = useState(1424);
-
-	useEffect(() => {
-		const stats = getSubscriptionStats();
-		setSubCount(stats.benchmarkWaitlistTotal);
-	}, []);
-
-	const refreshCount = () => {
-		setSubCount(getSubscriptionStats().benchmarkWaitlistTotal);
-	};
-
 	return (
 		<div
 			id="extension-spotlight"
@@ -265,11 +251,11 @@ export function ExtensionWaitlistCard() {
 						gap: "var(--space-base)",
 					}}
 				>
-				<CardHeader
-					eyebrow="RELEASE RADAR // TECHNICAL CHANGELOGS"
-					title="Subscribe to the release radar"
-					lede="Extension changelogs, new formats, engine upgrades and security audits — one dispatch per drop, straight from the engineering team."
-				/>
+					<CardHeader
+						eyebrow="RELEASE RADAR // TECHNICAL CHANGELOGS"
+						title="Subscribe to the release radar"
+						lede="Extension changelogs, new formats, engine upgrades and security audits — one dispatch per drop, straight from the engineering team."
+					/>
 
 					<p
 						className="mono"
@@ -279,7 +265,7 @@ export function ExtensionWaitlistCard() {
 							margin: 0,
 						}}
 					>
-						<CountUp end={subCount} /> SUBSCRIBED {"//"} RELEASE RADAR
+						ONE DISPATCH PER DROP {"//"} ONE-CLICK UNSUBSCRIBE
 					</p>
 
 					<SubscribeForm
@@ -288,7 +274,6 @@ export function ExtensionWaitlistCard() {
 						chips={CHANNELS}
 						emailPlaceholder="engineer@domain.com"
 						submitLabel="Subscribe for Updates ➔"
-						onSubscribed={refreshCount}
 					/>
 				</div>
 			</div>

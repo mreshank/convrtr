@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	deleteSubscriber,
 	exportSubscribersCSV,
@@ -7,6 +7,7 @@ import {
 	getSubscriptionStats,
 	saveSubscribers,
 	subscribeUser,
+	syncSubscriptionRemote,
 	toggleSubscriberStatus,
 } from "../subscriptions";
 
@@ -54,7 +55,8 @@ describe("subscriptions", () => {
 		expect(stats.totalCount).toBe(2);
 		expect(stats.extensionCount).toBe(1);
 		expect(stats.ecosystemCount).toBe(1);
-		expect(stats.benchmarkWaitlistTotal).toBeGreaterThan(1420);
+		// Real counts only; no inflated "benchmark" total.
+		expect(stats).not.toHaveProperty("benchmarkWaitlistTotal");
 	});
 
 	it("exports subscribers to CSV and JSON", () => {
@@ -65,5 +67,70 @@ describe("subscriptions", () => {
 
 		const json = exportSubscribersJSON();
 		expect(json).toContain("csv@domain.com");
+	});
+	it("never invents subscribers on an empty store", () => {
+		localStorage.removeItem("convrtr_subscribers");
+		expect(getSubscribers()).toEqual([]);
+		expect(localStorage.getItem("convrtr_subscribers")).toBeNull();
+	});
+
+	it("purges placeholder subscribers left by earlier builds", () => {
+		// Earlier builds seeded strangers' addresses as active subscribers, and
+		// the admin campaign composer mails whatever this store holds.
+		localStorage.setItem(
+			"convrtr_subscribers",
+			JSON.stringify([
+				{
+					id: "sub-seed-1",
+					email: "dev@acme-systems.io",
+					channels: ["extension"],
+					subscribedAt: 1,
+					status: "active",
+					source: "hero",
+				},
+				{
+					id: "sub-real",
+					email: "real@domain.com",
+					channels: ["extension"],
+					subscribedAt: 2,
+					status: "active",
+					source: "hero",
+				},
+			]),
+		);
+		expect(getSubscribers().map((s) => s.email)).toEqual(["real@domain.com"]);
+		expect(localStorage.getItem("convrtr_subscribers")).not.toContain(
+			"acme-systems",
+		);
+	});
+
+	describe("syncSubscriptionRemote", () => {
+		afterEach(() => {
+			vi.unstubAllGlobals();
+		});
+
+		it("is true only when the server confirms with ok:true", async () => {
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async () => new Response(JSON.stringify({ ok: true }))),
+			);
+			expect(await syncSubscriptionRemote("a@b.co")).toBe(true);
+		});
+
+		it("is false for a 200 HTML page or a server error", async () => {
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async () => new Response("<!doctype html>", { status: 200 })),
+			);
+			expect(await syncSubscriptionRemote("a@b.co")).toBe(false);
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(
+					async () =>
+						new Response(JSON.stringify({ error: "x" }), { status: 502 }),
+				),
+			);
+			expect(await syncSubscriptionRemote("a@b.co")).toBe(false);
+		});
 	});
 });

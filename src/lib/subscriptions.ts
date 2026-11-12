@@ -1,7 +1,12 @@
+import { apiUrl } from "@/lib/api-base";
+
 /**
  * Subscription System & Audience Management.
  *
- * Local-first persistence for:
+ * The real subscriber list lives server-side in the Resend Audience
+ * (`/api/subscribe`, `/api/subscribers`). This browser store only remembers
+ * which addresses this visitor subscribed from this device, and is written
+ * after the server confirms. Channels:
  * - Release radar: extension updates, events, and announcements
  * - Ecosystem & product updates
  * - Engine format decoders and release notes
@@ -25,58 +30,35 @@ export interface Subscriber {
 }
 
 const STORAGE_KEY = "convrtr_subscribers";
-const INITIAL_SUBSCRIBER_BENCHMARK = 1420;
 
-// Benchmark seed subscribers for immediate telemetry in local-first environment
-const SEED_SUBSCRIBERS: Subscriber[] = [
-	{
-		id: "sub-seed-1",
-		email: "dev@acme-systems.io",
-		channels: ["extension", "ecosystem"],
-		subscribedAt: Date.now() - 86400000 * 5,
-		status: "active",
-		source: "extension-waitlist",
-	},
-	{
-		id: "sub-seed-2",
-		email: "alex.rivas@designcore.co",
-		channels: ["extension", "releases"],
-		subscribedAt: Date.now() - 86400000 * 3,
-		status: "active",
-		source: "hero",
-	},
-	{
-		id: "sub-seed-3",
-		email: "sec-ops@privacy-guard.org",
-		channels: ["extension", "ecosystem", "security"],
-		subscribedAt: Date.now() - 86400000 * 2,
-		status: "active",
-		source: "radar",
-	},
-	{
-		id: "sub-seed-4",
-		email: "engineer.marcus@metaverse-lab.jp",
-		channels: ["releases", "extension"],
-		subscribedAt: Date.now() - 86400000 * 1,
-		status: "active",
-		source: "extension-waitlist",
-	},
-];
+/**
+ * Ids of the placeholder subscribers earlier builds wrote into localStorage
+ * on first read (dev@acme-systems.io and three more strangers' addresses).
+ * The admin campaign composer builds its recipient list from this store, so
+ * once `/api/campaign` could actually run, those placeholders would have been
+ * sent real email. They are never written now, and any copies already sitting
+ * in a browser are dropped the next time the list is read.
+ */
+const LEGACY_SEED_ID_PREFIX = "sub-seed-";
 
 export function getSubscribers(): Subscriber[] {
-	if (typeof window === "undefined") return [...SEED_SUBSCRIBERS];
+	if (typeof window === "undefined") return [];
 	try {
 		const raw = localStorage.getItem(STORAGE_KEY);
-		if (!raw) {
-			localStorage.setItem(STORAGE_KEY, JSON.stringify(SEED_SUBSCRIBERS));
-			return [...SEED_SUBSCRIBERS];
-		}
+		if (!raw) return [];
 		const parsed = JSON.parse(raw);
-		if (Array.isArray(parsed)) return parsed as Subscriber[];
+		if (!Array.isArray(parsed)) return [];
+		const real = (parsed as Subscriber[]).filter(
+			(s) => !String(s?.id ?? "").startsWith(LEGACY_SEED_ID_PREFIX),
+		);
+		if (real.length !== parsed.length) {
+			localStorage.setItem(STORAGE_KEY, JSON.stringify(real));
+		}
+		return real;
 	} catch {
 		// Storage access restricted
 	}
-	return [...SEED_SUBSCRIBERS];
+	return [];
 }
 
 export function saveSubscribers(subscribers: Subscriber[]): void {
@@ -88,15 +70,20 @@ export function saveSubscribers(subscribers: Subscriber[]): void {
 	}
 }
 
+export const INVALID_EMAIL_MESSAGE = "Please enter a valid email address.";
+
+export function isValidSubscriberEmail(email: string): boolean {
+	return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim().toLowerCase());
+}
+
 export function subscribeUser(
 	email: string,
 	channels: SubscriptionChannel[] = ["extension", "ecosystem"],
 	source: Subscriber["source"] = "extension-waitlist",
 ): { success: boolean; message: string; subscriber?: Subscriber } {
 	const trimmed = email.trim().toLowerCase();
-	const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-	if (!emailRegex.test(trimmed)) {
-		return { success: false, message: "Please enter a valid email address." };
+	if (!isValidSubscriberEmail(trimmed)) {
+		return { success: false, message: INVALID_EMAIL_MESSAGE };
 	}
 
 	const list = getSubscribers();
@@ -150,10 +137,10 @@ export function deleteSubscriber(id: string): void {
 }
 
 /**
- * Best-effort remote sync: POSTs the subscription to the first-party
- * Resend endpoint for double-opt-in / welcome email + Audience sync.
- * Local-first UX is authoritative — this never throws and never blocks
- * the UI. Returns true only on explicit 2xx.
+ * Registers the subscription server-side (welcome email + Audience sync).
+ * The server is the record of truth: callers show success only when this
+ * returns true, which requires the handler's explicit `{ ok: true }` (a
+ * bare 2xx could be a static host's HTML fallback). Never throws.
  */
 export async function syncSubscriptionRemote(
 	email: string,
@@ -166,7 +153,7 @@ export async function syncSubscriptionRemote(
 		const controller = new AbortController();
 		const timer = setTimeout(() => controller.abort(), 8000);
 		try {
-			const res = await fetch("/api/subscribe", {
+			const res = await fetch(apiUrl("/api/subscribe"), {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
@@ -175,7 +162,11 @@ export async function syncSubscriptionRemote(
 				body: JSON.stringify({ email, channels, source }),
 				signal: controller.signal,
 			});
-			return res.ok;
+			if (!res.ok) return false;
+			const body = (await res.json().catch(() => null)) as {
+				ok?: unknown;
+			} | null;
+			return body?.ok === true;
 		} finally {
 			clearTimeout(timer);
 		}
@@ -195,7 +186,6 @@ export function toggleSubscriberStatus(id: string): void {
 
 export function getSubscriptionStats(): {
 	totalCount: number;
-	benchmarkWaitlistTotal: number;
 	extensionCount: number;
 	ecosystemCount: number;
 	releasesCount: number;
@@ -215,7 +205,6 @@ export function getSubscriptionStats(): {
 
 	return {
 		totalCount: list.length,
-		benchmarkWaitlistTotal: INITIAL_SUBSCRIBER_BENCHMARK + list.length,
 		extensionCount,
 		ecosystemCount,
 		releasesCount,

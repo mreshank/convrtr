@@ -4,6 +4,7 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { ToolsDualMarquee } from "@/components/home/ToolsDualMarquee";
+import { MasterConverterClient } from "@/components/instrument/MasterConverterClient";
 import { toolsByCategory } from "@/core/registry/stats";
 import { BarChart } from "@/design/families/BarChart";
 
@@ -24,14 +25,19 @@ const SectionWarp = dynamic(() => import("@/components/effects/Hyperspeed"), {
 });
 
 /**
- * Section 2: the live conversion showcase, directly under the hero.
+ * Section 2: the live converter, directly under the hero.
  *
  * Section 1 (HeroBand) is the headline on the aurora; this band is the
- * instrument itself, running on the warp. The warp cruises until a
- * conversion surges it: pressing anywhere in the section throttles it up
- * while held, and an idle pulse surges it every few seconds so the speed
- * state reads without any input. The readout copy stays the state; the
- * canvas is only motion, hidden from assistive tech.
+ * working instrument itself, running on the warp. Dropped files convert
+ * on this page -- nothing here navigates away to do the work. The warp
+ * cruises until a conversion surges it: pressing anywhere in the section
+ * throttles it up while held, and an idle pulse surges it every few
+ * seconds so the speed state reads without any input. The readout copy
+ * stays the state; the canvas is only motion, hidden from assistive tech.
+ *
+ * Full-bleed like the hero: the negative inline margin cancels the
+ * shell's own gutter so the warp reaches the glass edge to edge, and the
+ * band stands a full viewport tall with its content centred.
  */
 export function LiveConverterSection() {
 	const [activeTab, setActiveTab] = useState<"instrument" | "registry">(
@@ -62,14 +68,21 @@ export function LiveConverterSection() {
 			style={{
 				position: "relative",
 				overflow: "hidden",
-				maxWidth: "var(--max-width)",
-				margin: "0 auto",
-				width: "100%",
+				// No width: with auto width the negative inline margins below
+				// expand the band past its wrapper to the glass on both
+				// sides. An explicit 100% would pin it to the wrapper's own
+				// box and leave the right gutter black.
+				minHeight: "100svh",
+				display: "flex",
+				flexDirection: "column",
+				justifyContent: "center",
 				// Pulls the band up over the shell's own section rhythm so it
 				// opens directly under the hero with no void between the two
 				// canvases: the aurora above, the warp below, one ground.
 				marginTop: "calc(var(--section-pad) * -1)",
-				borderRadius: "var(--radius)",
+				// Cancels the shell's horizontal gutter so the warp spans the
+				// full viewport width; the panel inside stays measured.
+				marginInline: "calc(var(--gap-md) * -1)",
 			}}
 		>
 			<div
@@ -83,7 +96,7 @@ export function LiveConverterSection() {
 			>
 				<SectionWarp boosted={boosted} />
 			</div>
-			<div style={{ position: "relative" }}>
+			<div style={{ position: "relative", width: "100%" }}>
 				<div className="w-full max-w-4xl mx-auto mt-[var(--gap-md)] rounded-[var(--radius)] border border-rule bg-surface overflow-hidden">
 					{/* Window Chrome Header Bar */}
 					<div className="flex items-center justify-between px-[var(--gap-sm)] py-[var(--space-base)] border-b border-rule bg-ground">
@@ -151,212 +164,42 @@ export function LiveConverterSection() {
 					{/* Tab Body */}
 					<div
 						style={{ display: activeTab === "instrument" ? "block" : "none" }}
-						className="p-[var(--gap-md)] flex flex-col gap-[var(--gap-sm)]"
+						className="p-[var(--gap-md)] flex flex-col gap-[var(--gap-md)]"
 					>
-						{/* Active On-Device Conversion Simulation Instrument */}
-						<div className="w-full rounded-[var(--radius)] border border-rule bg-ground p-[var(--gap-sm)] flex flex-col gap-[var(--space-base)]">
-							{/* Status Bar */}
-							<div
-								className="flex items-center justify-between border-b border-rule-subtle pb-[var(--space-base)] text-xs mono"
-								style={{ position: "relative" }}
+						{/* The working converter, inline: dropped files convert
+						    on this page, nothing navigates away to do it. */}
+						<MasterConverterClient />
+
+						{/* Popular shortcuts to individual tools */}
+						<div
+							style={{
+								display: "flex",
+								alignItems: "center",
+								justifyContent: "center",
+								gap: "var(--space-base)",
+								flexWrap: "wrap",
+							}}
+						>
+							<span
+								className="mono"
+								style={{
+									fontSize: "var(--mono-size)",
+									color: "var(--ink-muted)",
+									letterSpacing: "0.06em",
+								}}
 							>
-								<div className="flex items-center gap-2">
-									<span
-										className="w-2 h-2 rounded-full animate-pulse"
-										style={{ backgroundColor: "var(--accent)" }}
-										aria-hidden="true"
-									/>
-									<span style={{ color: "var(--ink)", fontWeight: 600 }}>
-										ACTIVE SESSION {"//"} INSTANT LOCAL PROCESSING
-									</span>
-								</div>
-								<span
-									style={{ color: "var(--ink-muted)" }}
-									className="hidden sm:inline-block"
+								POPULAR:
+							</span>
+							{QUICK_ACTIONS.map((action) => (
+								<Link
+									key={action.label}
+									href={action.href}
+									className="mono text-xs px-2 py-0.5 rounded-[var(--radius-control)] border border-rule bg-surface text-ink-muted hover:text-ink hover:border-ink transition-colors"
+									style={{ textDecoration: "none" }}
 								>
-									KERNEL: libvips-wasm-simd
-								</span>
-							</div>
-
-							{/* File Pipeline Visualizer */}
-							<div
-								className="grid grid-cols-1 md:grid-cols-3 gap-[var(--space-base)] items-center p-[var(--space-base)] rounded-[var(--radius)] border border-rule-subtle bg-surface"
-								style={{ position: "relative" }}
-							>
-								{/* Source Card */}
-								<div className="flex items-center gap-[var(--space-base)]">
-									<div
-										className="w-10 h-10 rounded-[var(--radius-control)] border border-rule flex flex-col items-center justify-center shrink-0"
-										style={{ backgroundColor: "var(--ground)" }}
-									>
-										<span
-											className="mono text-[9px]"
-											style={{ color: "var(--ink-muted)" }}
-										>
-											SRC
-										</span>
-										<span
-											className="mono text-xs font-bold"
-											style={{ color: "var(--ink)" }}
-										>
-											HEIC
-										</span>
-									</div>
-									<div className="flex flex-col min-w-0">
-										<span
-											className="mono text-xs font-semibold truncate"
-											style={{ color: "var(--ink)" }}
-										>
-											IMG_4092_RAW.HEIC
-										</span>
-										<span
-											className="mono text-[11px]"
-											style={{ color: "var(--ink-muted)" }}
-										>
-											48.2 MB · 4032×3024
-										</span>
-									</div>
-								</div>
-
-								{/* Transformation Gauge */}
-								<div className="flex flex-col items-center justify-center text-center gap-1">
-									<div
-										className="flex items-center gap-1.5 mono text-[11px]"
-										style={{ color: "var(--accent)" }}
-									>
-										<span>➔</span>
-										<span>CONVERTED IN 0.14s</span>
-										<span>➔</span>
-									</div>
-									<div className="w-full h-1.5 rounded-full border border-rule-subtle bg-ground overflow-hidden">
-										<div
-											className="h-full w-full"
-											style={{ backgroundColor: "var(--accent)" }}
-										/>
-									</div>
-									<span
-										className="mono text-[10px]"
-										style={{ color: "var(--ink-muted)" }}
-									>
-										344 MB/s · BIT-EXACT FIDELITY
-									</span>
-								</div>
-
-								{/* Output Target Card */}
-								<div className="flex items-center justify-between gap-[var(--space-base)]">
-									<div className="flex items-center gap-[var(--space-base)]">
-										<div
-											className="w-10 h-10 rounded-[var(--radius-control)] border border-rule flex flex-col items-center justify-center shrink-0"
-											style={{ backgroundColor: "var(--ground)" }}
-										>
-											<span
-												className="mono text-[9px]"
-												style={{ color: "var(--accent)" }}
-											>
-												OUT
-											</span>
-											<span
-												className="mono text-xs font-bold"
-												style={{ color: "var(--accent)" }}
-											>
-												JPG
-											</span>
-										</div>
-										<div className="flex flex-col min-w-0">
-											<span
-												className="mono text-xs font-semibold truncate"
-												style={{ color: "var(--ink)" }}
-											>
-												IMG_4092_RAW.jpg
-											</span>
-											<span
-												className="mono text-[11px]"
-												style={{ color: "var(--accent)" }}
-											>
-												3.8 MB (-92.1%)
-											</span>
-										</div>
-									</div>
-
-									<Link
-										href="/image/heic-to-jpg"
-										className="shrink-0 mono text-xs px-2.5 py-1.5 rounded-[var(--radius-control)] font-semibold transition-colors"
-										style={{
-											backgroundColor: "var(--ink)",
-											color: "var(--ground)",
-											textDecoration: "none",
-										}}
-									>
-										TRY LIVE ➔
-									</Link>
-								</div>
-							</div>
-
-							{/* Dropfield Area */}
-							<div
-								className="w-full min-h-36 rounded-[var(--radius)] border border-dashed border-rule p-[var(--gap-sm)] flex flex-col items-center justify-center text-center gap-2 bg-ground/50 transition-colors hover:border-rule-strong"
-								style={{ position: "relative" }}
-							>
-								<p
-									className="mono text-xs font-medium"
-									style={{
-										color: "var(--ink)",
-										margin: 0,
-										letterSpacing: "0.04em",
-									}}
-								>
-									DRAG & DROP ANY FILE TO CONVERT IN YOUR BROWSER
-								</p>
-								<p
-									className="mono text-[11px]"
-									style={{ color: "var(--ink-muted)", margin: 0 }}
-								>
-									100% Client-Side. No files uploaded. Works completely offline.
-								</p>
-
-								{/* Format Quick Triggers */}
-								<div className="flex flex-wrap items-center justify-center gap-1.5 mt-1">
-									{QUICK_ACTIONS.map((action) => (
-										<Link
-											key={action.label}
-											href={action.href}
-											className="mono text-xs px-2 py-0.5 rounded-[var(--radius-control)] border border-rule bg-surface text-ink-muted hover:text-ink hover:border-ink transition-colors"
-											style={{ textDecoration: "none" }}
-										>
-											{action.label}
-										</Link>
-									))}
-								</div>
-							</div>
-
-							{/* Live System Diagnostics Grid */}
-							<div
-								className="grid grid-cols-2 sm:grid-cols-4 gap-[var(--space-base)] pt-[var(--space-base)] border-t border-rule-subtle text-xs mono"
-								style={{ position: "relative" }}
-							>
-								<div className="flex flex-col">
-									<span style={{ color: "var(--ink-muted)" }}>WASM ENGINE</span>
-									<span style={{ color: "var(--accent)" }}>READY (ACTIVE)</span>
-								</div>
-								<div className="flex flex-col">
-									<span style={{ color: "var(--ink-muted)" }}>
-										STARTUP TIME
-									</span>
-									<span style={{ color: "var(--ink)" }}>0.18ms</span>
-								</div>
-								<div className="flex flex-col">
-									<span style={{ color: "var(--ink-muted)" }}>MEMORY HEAP</span>
-									<span style={{ color: "var(--ink)" }}>64MB LOCAL RAM</span>
-								</div>
-								<div className="flex flex-col">
-									<span style={{ color: "var(--ink-muted)" }}>
-										OUTBOUND HOPS
-									</span>
-									<span style={{ color: "var(--accent)" }}>
-										0 BYTES (AIR-GAPPED)
-									</span>
-								</div>
-							</div>
+									{action.label}
+								</Link>
+							))}
 						</div>
 					</div>
 

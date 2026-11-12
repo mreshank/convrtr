@@ -223,8 +223,8 @@ export function SupportClient() {
 				email:
 					result.mode === "online_transmitted"
 						? "sent"
-						: result.mode === "offline_queued"
-							? "local-only"
+						: result.queued
+							? "queued"
 							: "failed",
 			});
 		} catch {

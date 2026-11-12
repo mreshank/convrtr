@@ -2,10 +2,11 @@
 
 import { useUser } from "@clerk/react";
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useState } from "react";
+import { CATEGORIES, TOOLS } from "@/core/registry";
+import { supportedFormats } from "@/core/registry/stats";
 import {
 	hasLocalAdminOverride,
-	isSuperAdminEmail,
 	isSuperAdminUser,
 	SUPER_ADMIN_EMAILS,
 	verifyAdminPasskey,
@@ -15,21 +16,13 @@ import {
 	type BroadcastMessage,
 	type BroadcastTarget,
 	type BroadcastType,
-	createBroadcast,
-	deleteBroadcast,
-	getBroadcasts,
-	toggleBroadcastActive,
+	buildPublishSnippet,
+	createDraftBroadcast,
+	deleteDraftBroadcast,
+	getDraftBroadcasts,
+	PUBLISHED_BROADCASTS,
+	toggleDraftPreview,
 } from "@/lib/broadcasts";
-import {
-	deleteSubscriber,
-	exportSubscribersCSV,
-	exportSubscribersJSON,
-	getSubscribers,
-	type Subscriber,
-	type SubscriptionChannel,
-	subscribeUser,
-	toggleSubscriberStatus,
-} from "@/lib/subscriptions";
 import {
 	buildAutoTicketMarkdown,
 	clearTickets,
@@ -46,20 +39,302 @@ type AdminTab =
 	| "tickets"
 	| "audit";
 
+const ADMIN_SECRET_KEY = "convrtr_admin_api_secret";
+
+/** One contact in the Resend audience, as `GET /api/subscribers` returns it. */
+export interface AudienceContact {
+	email: string;
+	createdAt: string;
+	unsubscribed: boolean;
+}
+
+/**
+ * The subscriber roster comes from the server, never from this browser's
+ * storage. Earlier builds listed (and mailed) whatever localStorage held,
+ * which was placeholder strangers plus the admin's own test entries and
+ * never a single real visitor's address.
+ */
+export type RosterState =
+	| { kind: "idle" }
+	| { kind: "no-secret" }
+	| { kind: "loading" }
+	| { kind: "ready"; contacts: AudienceContact[] }
+	| { kind: "unauthorized" }
+	| { kind: "no-audience"; message: string }
+	| { kind: "error"; message: string };
+
+export interface AdminResponse {
+	/** HTTP status; 0 when the request never got a response. */
+	status: number;
+	data: Record<string, unknown>;
+}
+
+type Notice = { type: "success" | "error"; text: string };
+
+function errorText(data: Record<string, unknown>, fallback: string): string {
+	return typeof data.error === "string" && data.error.trim()
+		? data.error
+		: fallback;
+}
+
+function isAudienceContact(value: unknown): value is AudienceContact {
+	if (!value || typeof value !== "object") return false;
+	const v = value as Record<string, unknown>;
+	return typeof v.email === "string" && typeof v.unsubscribed === "boolean";
+}
+
+/** Authenticated call to an admin endpoint. Never throws. */
+export async function adminRequest(
+	path: string,
+	secret: string,
+	body?: Record<string, unknown>,
+): Promise<AdminResponse> {
+	try {
+		const res = await fetch(path, {
+			method: body === undefined ? "GET" : "POST",
+			headers: {
+				Accept: "application/json",
+				Authorization: `Bearer ${secret.trim()}`,
+				...(body === undefined ? {} : { "Content-Type": "application/json" }),
+			},
+			body: body === undefined ? undefined : JSON.stringify(body),
+		});
+		const parsed: unknown = await res.json().catch(() => null);
+		return {
+			status: res.status,
+			data:
+				parsed && typeof parsed === "object"
+					? (parsed as Record<string, unknown>)
+					: {},
+		};
+	} catch {
+		return { status: 0, data: {} };
+	}
+}
+
+export function rosterFromResponse({
+	status,
+	data,
+}: AdminResponse): RosterState {
+	if (status === 200 && data.ok === true && Array.isArray(data.contacts)) {
+		return {
+			kind: "ready",
+			contacts: data.contacts.filter(isAudienceContact).map((c) => ({
+				email: c.email,
+				createdAt: typeof c.createdAt === "string" ? c.createdAt : "",
+				unsubscribed: c.unsubscribed,
+			})),
+		};
+	}
+	if (status === 401) return { kind: "unauthorized" };
+	if (status === 503 && data.audienceConfigured === false) {
+		return {
+			kind: "no-audience",
+			message: errorText(data, "RESEND_AUDIENCE_ID is not configured"),
+		};
+	}
+	if (status === 0) {
+		return {
+			kind: "error",
+			message: "NETWORK ERROR — /api/subscribers did not respond",
+		};
+	}
+	return { kind: "error", message: errorText(data, `HTTP ${status}`) };
+}
+
+export function describeRoster(roster: RosterState): string {
+	switch (roster.kind) {
+		case "ready": {
+			const active = roster.contacts.filter((c) => !c.unsubscribed).length;
+			return `CONNECTED // ${active} ACTIVE, ${roster.contacts.length - active} UNSUBSCRIBED IN THE RESEND AUDIENCE`;
+		}
+		case "idle":
+		case "loading":
+			return "LOADING THE RESEND AUDIENCE…";
+		case "no-secret":
+			return "NOT CONNECTED — PASTE ADMIN_API_SECRET TO LOAD THE REAL SUBSCRIBER LIST.";
+		case "unauthorized":
+			return "ADMIN_API_SECRET REJECTED (401) — CHECK THE VALUE SET IN VERCEL.";
+		case "no-audience":
+			return "RESEND_AUDIENCE_ID IS NOT SET IN VERCEL — THE SERVER HAS NO SUBSCRIBER LIST TO READ OR MAIL. SET IT AND REDEPLOY.";
+		case "error":
+			return `AUDIENCE LOAD FAILED: ${roster.message}`;
+	}
+}
+
+export interface CampaignOutcome {
+	type: "success" | "error";
+	text: string;
+	/** Messages Resend accepted; null when the server reported none. */
+	sent: number | null;
+}
+
+export function describeCampaignResult({
+	status,
+	data,
+}: AdminResponse): CampaignOutcome {
+	const sent = typeof data.sent === "number" ? data.sent : null;
+	if (status === 200 && data.ok === true) {
+		return {
+			type: "success",
+			text:
+				sent === null
+					? "DISPATCH ACCEPTED — THE SERVER REPORTED NO SENT COUNT."
+					: `DISPATCHED VIA RESEND TO ${sent} RECIPIENTS.`,
+			sent,
+		};
+	}
+	if (status === 502 && sent !== null) {
+		const total = typeof data.total === "number" ? data.total : "?";
+		// The server reports a 0-based chunk index; chunks hold 100 recipients.
+		const chunk =
+			typeof data.failedAtChunk === "number" ? data.failedAtChunk + 1 : "?";
+		return {
+			type: "error",
+			text: `PARTIAL DISPATCH: SENT ${sent} OF ${total}, FAILED AT CHUNK ${chunk}. DO NOT RESEND BLINDLY — RECIPIENTS IN EARLIER CHUNKS ALREADY HAVE THIS EMAIL.`,
+			sent,
+		};
+	}
+	if (status === 401) {
+		return {
+			type: "error",
+			text: "UNAUTHORIZED — ADMIN_API_SECRET REJECTED.",
+			sent: null,
+		};
+	}
+	if (status === 0) {
+		return {
+			type: "error",
+			text: "NETWORK ERROR — /api/campaign DID NOT RESPOND. NOTHING IS CONFIRMED SENT.",
+			sent: null,
+		};
+	}
+	return {
+		type: "error",
+		text: errorText(data, `DISPATCH FAILED (HTTP ${status})`),
+		sent,
+	};
+}
+
+function csvCell(value: string): string {
+	return `"${value.replace(/"/g, '""')}"`;
+}
+
+export function contactsToCSV(contacts: AudienceContact[]): string {
+	const rows = contacts.map((c) =>
+		[c.email, c.unsubscribed ? "unsubscribed" : "active", c.createdAt]
+			.map(csvCell)
+			.join(","),
+	);
+	return ["Email,Status,CreatedAt", ...rows].join("\n");
+}
+
+function downloadText(text: string, type: string, filename: string): void {
+	const blob = new Blob([text], { type });
+	const url = URL.createObjectURL(blob);
+	const link = document.createElement("a");
+	link.href = url;
+	link.setAttribute("download", filename);
+	document.body.appendChild(link);
+	link.click();
+	document.body.removeChild(link);
+	setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const monoText: CSSProperties = {
+	fontFamily: "var(--font-mono)",
+	fontSize: "var(--mono-size)",
+};
+
+const panelStyle: CSSProperties = {
+	borderWidth: "var(--rule-width)",
+	borderStyle: "solid",
+	borderColor: "var(--rule)",
+	backgroundColor: "var(--surface)",
+};
+
+const fieldStyle: CSSProperties = {
+	...monoText,
+	padding: "calc(var(--space-base) / 2) var(--space-base)",
+	borderWidth: "var(--rule-width)",
+	borderStyle: "solid",
+	borderColor: "var(--rule)",
+	backgroundColor: "var(--ground)",
+	color: "var(--ink)",
+	outline: "none",
+};
+
+const pillButtonStyle: CSSProperties = {
+	...monoText,
+	padding: "calc(var(--space-base) / 2) var(--space-base)",
+	borderRadius: "var(--radius-pill)",
+	borderWidth: "var(--rule-width)",
+	borderStyle: "solid",
+	borderColor: "var(--rule)",
+	backgroundColor: "var(--surface)",
+	color: "var(--ink)",
+	cursor: "pointer",
+};
+
+const primaryButtonStyle: CSSProperties = {
+	...monoText,
+	padding: "calc(var(--space-base) / 2) var(--gap-sm)",
+	borderRadius: "var(--radius-pill)",
+	backgroundColor: "var(--ink)",
+	color: "var(--ground)",
+	fontWeight: 600,
+	border: "none",
+	cursor: "pointer",
+	textTransform: "uppercase",
+};
+
+const textButtonStyle: CSSProperties = {
+	...monoText,
+	background: "transparent",
+	border: "none",
+	color: "var(--ink-muted)",
+	cursor: "pointer",
+	padding: 0,
+};
+
+const metaLabelStyle: CSSProperties = {
+	color: "var(--ink-muted)",
+	fontSize: "var(--mono-size)",
+	display: "block",
+	marginBottom: "calc(var(--space-base) / 4)",
+};
+
+function noticeStyle(type: Notice["type"]): CSSProperties {
+	return {
+		...monoText,
+		padding: "calc(var(--space-base) / 2) var(--space-base)",
+		borderWidth: "var(--rule-width)",
+		borderStyle: "solid",
+		borderColor: type === "success" ? "var(--accent)" : "var(--rule-strong)",
+		color: type === "success" ? "var(--accent)" : "var(--ink)",
+	};
+}
+
 export function AdminDashboardPage() {
 	const { isSignedIn, user, isLoaded } = useUser();
 	const [localOverride, setLocalOverride] = useState(false);
 	const [passkeyInput, setPasskeyInput] = useState("");
 	const [activeTab, setActiveTab] = useState<AdminTab>("kpis");
 
-	// Subscribers state
-	const [subscribers, setSubscribers] = useState<Subscriber[]>([]);
+	// Server access: every audience and campaign call carries this secret.
+	const [adminSecret, setAdminSecret] = useState("");
+
+	// Subscribers: the Resend audience, loaded from the server.
+	const [roster, setRoster] = useState<RosterState>({ kind: "idle" });
+	const [rosterNotice, setRosterNotice] = useState<Notice | null>(null);
+	const [pendingEmail, setPendingEmail] = useState<string | null>(null);
 	const [subSearch, setSubSearch] = useState("");
-	const [subChannelFilter, setSubChannelFilter] = useState<string>("all");
 	const [newSubEmail, setNewSubEmail] = useState("");
 
-	// Broadcasts state
-	const [broadcasts, setBroadcasts] = useState<BroadcastMessage[]>([]);
+	// Broadcast drafts: composed and previewed in this browser only.
+	const [drafts, setDrafts] = useState<BroadcastMessage[]>([]);
+	const [openSnippetId, setOpenSnippetId] = useState<string | null>(null);
+	const [snippetNotice, setSnippetNotice] = useState<string | null>(null);
 	const [newBcType, setNewBcType] = useState<BroadcastType>("banner");
 	const [newBcLevel, setNewBcLevel] = useState<BroadcastLevel>("accent");
 	const [newBcTarget, setNewBcTarget] = useState<BroadcastTarget>("all");
@@ -68,46 +343,68 @@ export function AdminDashboardPage() {
 	const [newBcCtaLabel, setNewBcCtaLabel] = useState("");
 	const [newBcCtaHref, setNewBcCtaHref] = useState("");
 
-	// Email Campaign state
+	// Email campaign: dry run first, then an explicit confirmed send.
 	const [campaignSubject, setCampaignSubject] = useState("");
-	const [campaignAudience, setCampaignAudience] = useState<string>("extension");
 	const [campaignBody, setCampaignBody] = useState("");
-	const [campaignSecret, setCampaignSecret] = useState("");
-	const [campaignSending, setCampaignSending] = useState(false);
-	const [campaignStatus, setCampaignStatus] = useState<{
-		type: "success" | "error";
-		text: string;
+	const [campaignBusy, setCampaignBusy] = useState<
+		"idle" | "checking" | "sending"
+	>("idle");
+	const [campaignPrepared, setCampaignPrepared] = useState<{
+		recipients: number;
+		subject: string;
+		body: string;
 	} | null>(null);
+	const [campaignStatus, setCampaignStatus] = useState<Notice | null>(null);
 	const [campaignLogs, setCampaignLogs] = useState<
-		Array<{ date: string; subject: string; recipients: number }>
+		Array<{
+			date: string;
+			subject: string;
+			recipients: number;
+			outcome: "SENT" | "PARTIAL";
+		}>
 	>([]);
 
-	// Audit logs state
+	// Session action log (this tab only, not persisted)
 	const [auditLogs, setAuditLogs] = useState<
 		Array<{ timestamp: string; action: string; actor: string }>
 	>([]);
 
-	// Support tickets state (auto-filed failures + visitor-submitted)
+	// Support tickets filed from this browser (auto failures + visitor tickets)
 	const [tickets, setTickets] = useState<SupportTicket[]>([]);
 	const [expandedTicketId, setExpandedTicketId] = useState<string | null>(null);
 
-	const refreshData = useCallback(() => {
-		setSubscribers(getSubscribers());
-		setBroadcasts(getBroadcasts());
+	const refreshLocal = useCallback(() => {
+		setDrafts(getDraftBroadcasts());
 		setTickets(getTickets());
+	}, []);
+
+	const loadRoster = useCallback(async (secret: string) => {
+		if (!secret.trim()) {
+			setRoster({ kind: "no-secret" });
+			return;
+		}
+		setRoster({ kind: "loading" });
+		setRoster(
+			rosterFromResponse(await adminRequest("/api/subscribers", secret)),
+		);
 	}, []);
 
 	useEffect(() => {
 		setLocalOverride(hasLocalAdminOverride());
-		refreshData();
+		refreshLocal();
+		let saved = "";
 		try {
-			const saved = sessionStorage.getItem("convrtr_admin_api_secret");
-			if (saved) setCampaignSecret(saved);
+			saved = sessionStorage.getItem(ADMIN_SECRET_KEY) ?? "";
 		} catch {
 			// Storage unavailable
 		}
+		if (saved) {
+			setAdminSecret(saved);
+			void loadRoster(saved);
+		} else {
+			setRoster({ kind: "no-secret" });
+		}
 
-		// Initial audit log
 		setAuditLogs([
 			{
 				timestamp: new Date().toISOString(),
@@ -115,7 +412,7 @@ export function AdminDashboardPage() {
 				actor: "system",
 			},
 		]);
-	}, [refreshData]);
+	}, [refreshLocal, loadRoster]);
 
 	const isSuperAdmin =
 		localOverride || (isLoaded && isSignedIn && isSuperAdminUser(user));
@@ -144,57 +441,93 @@ export function AdminDashboardPage() {
 		]);
 	};
 
-	const handleAddSubscriber = (e: React.FormEvent) => {
+	const handleConnect = (e: React.FormEvent) => {
 		e.preventDefault();
-		if (!newSubEmail.trim()) return;
-		subscribeUser(newSubEmail, ["extension", "ecosystem"], "admin");
-		setNewSubEmail("");
-		refreshData();
-		logAction(`Added subscriber: ${newSubEmail}`);
+		const secret = adminSecret.trim();
+		try {
+			if (secret) sessionStorage.setItem(ADMIN_SECRET_KEY, secret);
+			else sessionStorage.removeItem(ADMIN_SECRET_KEY);
+		} catch {
+			// Storage unavailable; the secret still lives in this tab's state.
+		}
+		void loadRoster(secret);
+		logAction(
+			secret ? "Connected admin API session" : "Cleared admin API secret",
+		);
 	};
 
-	const handleDeleteSub = (id: string, email: string) => {
-		deleteSubscriber(id);
-		refreshData();
-		logAction(`Deleted subscriber: ${email}`);
+	const runSubscriberAction = async (
+		action: "add" | "unsubscribe" | "resubscribe" | "remove",
+		email: string,
+	): Promise<boolean> => {
+		if (!adminSecret.trim()) {
+			setRosterNotice({
+				type: "error",
+				text: "ADMIN_API_SECRET REQUIRED — CONNECT ABOVE FIRST.",
+			});
+			return false;
+		}
+		setPendingEmail(email);
+		setRosterNotice(null);
+		const res = await adminRequest("/api/subscribers", adminSecret, {
+			action,
+			email,
+		});
+		setPendingEmail(null);
+		if (res.status === 200 && res.data.ok === true) {
+			setRosterNotice({
+				type: "success",
+				text: `${action.toUpperCase()} CONFIRMED BY SERVER: ${email}`,
+			});
+			logAction(`Subscriber ${action}: ${email}`);
+			void loadRoster(adminSecret);
+			return true;
+		}
+		const reason =
+			res.status === 401
+				? "UNAUTHORIZED — ADMIN_API_SECRET REJECTED"
+				: res.status === 0
+					? "NETWORK ERROR — NO RESPONSE"
+					: errorText(res.data, `HTTP ${res.status}`);
+		setRosterNotice({
+			type: "error",
+			text: `${action.toUpperCase()} FAILED FOR ${email}: ${reason}`,
+		});
+		logAction(`Subscriber ${action} FAILED: ${email} (${reason})`);
+		return false;
 	};
 
-	const handleToggleSub = (id: string) => {
-		toggleSubscriberStatus(id);
-		refreshData();
-		logAction(`Toggled subscriber status: ${id}`);
+	const handleAddSubscriber = async (e: React.FormEvent) => {
+		e.preventDefault();
+		const email = newSubEmail.trim().toLowerCase();
+		if (!email) return;
+		if (await runSubscriberAction("add", email)) setNewSubEmail("");
 	};
 
 	const handleExportCSV = () => {
-		const csv = exportSubscribersCSV();
-		const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-		const url = URL.createObjectURL(blob);
-		const link = document.createElement("a");
-		link.href = url;
-		link.setAttribute("download", `convrtr-subscribers-${Date.now()}.csv`);
-		document.body.appendChild(link);
-		link.click();
-		document.body.removeChild(link);
-		logAction("Exported subscribers to CSV");
+		if (roster.kind !== "ready") return;
+		downloadText(
+			contactsToCSV(roster.contacts),
+			"text/csv;charset=utf-8;",
+			`convrtr-subscribers-${Date.now()}.csv`,
+		);
+		logAction(`Exported ${roster.contacts.length} subscribers to CSV`);
 	};
 
 	const handleExportJSON = () => {
-		const json = exportSubscribersJSON();
-		const blob = new Blob([json], { type: "application/json" });
-		const url = URL.createObjectURL(blob);
-		const link = document.createElement("a");
-		link.href = url;
-		link.setAttribute("download", `convrtr-subscribers-${Date.now()}.json`);
-		document.body.appendChild(link);
-		link.click();
-		document.body.removeChild(link);
-		logAction("Exported subscribers to JSON");
+		if (roster.kind !== "ready") return;
+		downloadText(
+			JSON.stringify(roster.contacts, null, 2),
+			"application/json",
+			`convrtr-subscribers-${Date.now()}.json`,
+		);
+		logAction(`Exported ${roster.contacts.length} subscribers to JSON`);
 	};
 
 	const handleCreateBroadcast = (e: React.FormEvent) => {
 		e.preventDefault();
 		if (!newBcTitle.trim() || !newBcContent.trim()) return;
-		createBroadcast({
+		const draft = createDraftBroadcast({
 			type: newBcType,
 			title: newBcTitle,
 			content: newBcContent,
@@ -210,101 +543,126 @@ export function AdminDashboardPage() {
 		setNewBcContent("");
 		setNewBcCtaLabel("");
 		setNewBcCtaHref("");
-		refreshData();
-		logAction(`Created broadcast: ${newBcTitle}`);
+		refreshLocal();
+		setOpenSnippetId(draft.id);
+		setSnippetNotice(null);
+		logAction(`Created broadcast draft: ${draft.title}`);
 	};
 
-	const handleToggleBroadcast = (id: string) => {
-		toggleBroadcastActive(id);
-		refreshData();
-		logAction(`Toggled broadcast status: ${id}`);
+	const handleToggleDraft = (id: string) => {
+		toggleDraftPreview(id);
+		refreshLocal();
+		logAction(`Toggled draft preview: ${id}`);
 	};
 
-	const handleDeleteBroadcast = (id: string) => {
-		deleteBroadcast(id);
-		refreshData();
-		logAction(`Deleted broadcast: ${id}`);
+	const handleDeleteDraft = (id: string) => {
+		deleteDraftBroadcast(id);
+		refreshLocal();
+		if (openSnippetId === id) setOpenSnippetId(null);
+		logAction(`Deleted broadcast draft: ${id}`);
 	};
+
+	const handleCopySnippet = async (draft: BroadcastMessage) => {
+		setOpenSnippetId(draft.id);
+		try {
+			await navigator.clipboard.writeText(buildPublishSnippet(draft));
+			setSnippetNotice(
+				"SNIPPET COPIED — PASTE IT INTO PUBLISHED_BROADCASTS IN src/lib/broadcasts.ts AND DEPLOY.",
+			);
+		} catch {
+			setSnippetNotice(
+				"CLIPBOARD UNAVAILABLE — SELECT THE SNIPPET BELOW AND COPY IT BY HAND.",
+			);
+		}
+		logAction(`Copied publish snippet: ${draft.title}`);
+	};
+
+	const campaignSubjectValue = campaignSubject.trim();
+	const campaignBodyValue = campaignBody.trim();
+	const campaignIsPrepared =
+		campaignPrepared !== null &&
+		campaignPrepared.subject === campaignSubjectValue &&
+		campaignPrepared.body === campaignBodyValue;
 
 	const handleSendCampaign = async (e: React.FormEvent) => {
 		e.preventDefault();
-		if (!campaignSubject.trim() || !campaignBody.trim() || campaignSending)
+		if (!campaignSubjectValue || !campaignBodyValue || campaignBusy !== "idle")
 			return;
-		if (!campaignSecret.trim()) {
+		if (!adminSecret.trim()) {
 			setCampaignStatus({
 				type: "error",
-				text: "ADMIN_API_SECRET required — paste it below. It is kept in sessionStorage only, never committed.",
+				text: "ADMIN_API_SECRET REQUIRED — CONNECT ABOVE FIRST.",
 			});
 			return;
 		}
-		const activeSubs = subscribers.filter((s) => s.status === "active");
-		const targeted =
-			campaignAudience === "extension"
-				? activeSubs.filter((s) => s.channels.includes("extension"))
-				: activeSubs;
-		// Server caps at 500; slice here so the UI count matches reality.
-		// Benchmark 1,420 is display-only — only real local emails can receive.
-		const recipients = targeted.map((s) => s.email).slice(0, 500);
-		if (recipients.length === 0) {
-			setCampaignStatus({
-				type: "error",
-				text: "No active local subscribers match this audience. Real sends go only to local emails (benchmark count is display-only).",
+
+		// Step one: dry run. The server counts the real audience; nothing sends.
+		if (!campaignIsPrepared) {
+			setCampaignBusy("checking");
+			setCampaignStatus(null);
+			const res = await adminRequest("/api/campaign", adminSecret, {
+				subject: campaignSubjectValue,
+				bodyMarkdown: campaignBodyValue,
+				dryRun: true,
 			});
+			setCampaignBusy("idle");
+			if (
+				res.status === 200 &&
+				res.data.ok === true &&
+				typeof res.data.recipients === "number"
+			) {
+				setCampaignPrepared({
+					recipients: res.data.recipients,
+					subject: campaignSubjectValue,
+					body: campaignBodyValue,
+				});
+				setCampaignStatus({
+					type: "success",
+					text: `DRY RUN: ${res.data.recipients} ACTIVE RECIPIENTS IN THE RESEND AUDIENCE. NOTHING SENT YET — CONFIRM TO DISPATCH.`,
+				});
+			} else {
+				setCampaignPrepared(null);
+				setCampaignStatus({
+					type: "error",
+					text:
+						res.status === 200
+							? "DRY RUN FAILED — THE SERVER REPORTED NO RECIPIENT COUNT."
+							: describeCampaignResult(res).text,
+				});
+			}
 			return;
 		}
-		setCampaignSending(true);
+
+		// Step two: the confirmed send.
+		setCampaignBusy("sending");
 		setCampaignStatus(null);
-		try {
-			try {
-				sessionStorage.setItem("convrtr_admin_api_secret", campaignSecret);
-			} catch {
-				// Storage unavailable
-			}
-			const res = await fetch("/api/campaign", {
-				method: "POST",
-				headers: {
-					"Content-Type": "application/json",
-					Accept: "application/json",
-					Authorization: `Bearer ${campaignSecret.trim()}`,
-				},
-				body: JSON.stringify({
-					subject: campaignSubject.trim(),
-					bodyMarkdown: campaignBody.trim(),
-					recipients,
-				}),
-			});
-			const data = (await res.json().catch(() => ({}))) as {
-				sent?: number;
-				error?: string;
-			};
-			if (!res.ok) {
-				throw new Error(data.error || `Dispatch failed (${res.status})`);
-			}
-			const sent =
-				typeof data.sent === "number" ? data.sent : recipients.length;
+		const res = await adminRequest("/api/campaign", adminSecret, {
+			subject: campaignSubjectValue,
+			bodyMarkdown: campaignBodyValue,
+		});
+		setCampaignBusy("idle");
+		setCampaignPrepared(null);
+		const outcome = describeCampaignResult(res);
+		setCampaignStatus({ type: outcome.type, text: outcome.text });
+		if (outcome.type === "success" || (outcome.sent ?? 0) > 0) {
 			setCampaignLogs((prev) => [
 				{
 					date: new Date().toISOString(),
-					subject: campaignSubject,
-					recipients: sent,
+					subject: campaignSubjectValue,
+					recipients: outcome.sent ?? 0,
+					outcome: outcome.type === "success" ? "SENT" : "PARTIAL",
 				},
 				...prev,
 			]);
-			logAction(
-				`Dispatched Resend campaign "${campaignSubject}" to ${sent} recipients`,
-			);
-			setCampaignStatus({
-				type: "success",
-				text: `Dispatched via Resend to ${sent} recipients.`,
-			});
+		}
+		logAction(
+			outcome.type === "success"
+				? `Dispatched Resend campaign "${campaignSubjectValue}" to ${outcome.sent ?? "an unreported number of"} recipients`
+				: `Campaign dispatch failed: ${outcome.text}`,
+		);
+		if (outcome.type === "success") {
 			setCampaignSubject("");
 			setCampaignBody("");
-		} catch (err) {
-			const text = err instanceof Error ? err.message : "Dispatch failed";
-			setCampaignStatus({ type: "error", text });
-			logAction(`Campaign dispatch failed: ${text}`);
-		} finally {
-			setCampaignSending(false);
 		}
 	};
 
@@ -371,8 +729,7 @@ export function AdminDashboardPage() {
 						<strong style={{ color: "var(--ink)" }}>
 							{SUPER_ADMIN_EMAILS.join(", ")}
 						</strong>
-						. Unauthenticated or unauthorized access attempts are logged to the
-						local security audit ledger.
+						.
 					</p>
 
 					<div
@@ -493,26 +850,21 @@ export function AdminDashboardPage() {
 	// -------------------------------------------------------------
 	// AUTHORIZED SUPER ADMIN DASHBOARD VIEW
 	// -------------------------------------------------------------
-	const filteredSubscribers = subscribers.filter((s) => {
-		const matchesEmail = s.email
-			.toLowerCase()
-			.includes(subSearch.toLowerCase());
-		const matchesChannel =
-			subChannelFilter === "all" ||
-			s.channels.includes(subChannelFilter as SubscriptionChannel);
-		return matchesEmail && matchesChannel;
-	});
-
-	const totalSubscribedEst = subscribers.length + 1420;
-	const totalImpressions = broadcasts.reduce(
-		(sum, b) => sum + (b.impressions || 0),
-		0,
+	const rosterContacts = roster.kind === "ready" ? roster.contacts : [];
+	const searchNeedle = subSearch.trim().toLowerCase();
+	const filteredContacts = rosterContacts.filter((c) =>
+		c.email.toLowerCase().includes(searchNeedle),
 	);
-	const totalClicks = broadcasts.reduce((sum, b) => sum + (b.clicks || 0), 0);
-	const ctrPercent =
-		totalImpressions > 0
-			? ((totalClicks / totalImpressions) * 100).toFixed(1)
-			: "0.0";
+	const activeContactCount = rosterContacts.filter(
+		(c) => !c.unsubscribed,
+	).length;
+	const rosterCountLabel =
+		roster.kind === "ready" ? String(rosterContacts.length) : "—";
+	const liveBroadcastCount = PUBLISHED_BROADCASTS.filter(
+		(b) => b.active,
+	).length;
+	const previewingDraftCount = drafts.filter((d) => d.active).length;
+	const formatCount = supportedFormats().length;
 
 	return (
 		<div
@@ -617,7 +969,10 @@ export function AdminDashboardPage() {
 					</Link>
 					<button
 						type="button"
-						onClick={refreshData}
+						onClick={() => {
+							refreshLocal();
+							if (adminSecret.trim()) void loadRoster(adminSecret);
+						}}
 						style={{
 							padding: "calc(var(--space-base) / 2) var(--space-base)",
 							borderRadius: "var(--radius-pill)",
@@ -636,6 +991,56 @@ export function AdminDashboardPage() {
 				</div>
 			</div>
 
+			{/* Admin API access: every server-backed tab uses this secret */}
+			<form
+				onSubmit={handleConnect}
+				style={{
+					...panelStyle,
+					padding: "var(--space-base)",
+					display: "flex",
+					flexDirection: "column",
+					gap: "calc(var(--space-base) / 2)",
+				}}
+			>
+				<label
+					htmlFor="admin-api-secret"
+					className="meta"
+					style={metaLabelStyle}
+				>
+					ADMIN_API_SECRET {"//"} SERVER ACCESS (THIS TAB ONLY, NEVER COMMITTED)
+				</label>
+				<div
+					style={{
+						display: "flex",
+						gap: "var(--space-base)",
+						flexWrap: "wrap",
+					}}
+				>
+					<input
+						id="admin-api-secret"
+						type="password"
+						placeholder="Paste ADMIN_API_SECRET from Vercel env"
+						value={adminSecret}
+						onChange={(e) => setAdminSecret(e.target.value)}
+						style={{ ...fieldStyle, flex: 1, minWidth: "16rem" }}
+					/>
+					<button type="submit" style={primaryButtonStyle}>
+						Connect ➔
+					</button>
+				</div>
+				<span
+					role="status"
+					className="mono"
+					style={{
+						fontSize: "var(--mono-size)",
+						color:
+							roster.kind === "ready" ? "var(--accent)" : "var(--ink-muted)",
+					}}
+				>
+					{describeRoster(roster)}
+				</span>
+			</form>
+
 			{/* Module Navigation Tabs */}
 			<div
 				style={{
@@ -651,10 +1056,10 @@ export function AdminDashboardPage() {
 				{(
 					[
 						{ id: "kpis", label: "KPIs & Telemetry" },
-						{ id: "subscribers", label: `Subscribers (${subscribers.length})` },
+						{ id: "subscribers", label: `Subscribers (${rosterCountLabel})` },
 						{
 							id: "broadcasts",
-							label: `Alerts & Banners (${broadcasts.length})`,
+							label: `Alerts & Banners (${liveBroadcastCount} live / ${drafts.length} drafts)`,
 						},
 						{ id: "extension", label: "Chrome Extension Radar" },
 						{ id: "campaigns", label: "Email Dispatcher" },
@@ -662,7 +1067,7 @@ export function AdminDashboardPage() {
 							id: "tickets",
 							label: `Support Tickets (${tickets.length})`,
 						},
-						{ id: "audit", label: "Security Audit Log" },
+						{ id: "audit", label: "Session Action Log" },
 					] as const
 				).map((tab) => {
 					const isSelected = activeTab === tab.id;
@@ -727,7 +1132,7 @@ export function AdminDashboardPage() {
 									fontSize: "var(--mono-size)",
 								}}
 							>
-								TOTAL SUBSCRIBED
+								ACTIVE SUBSCRIBERS
 							</div>
 							<div
 								className="mono"
@@ -738,7 +1143,9 @@ export function AdminDashboardPage() {
 									lineHeight: 1.2,
 								}}
 							>
-								{totalSubscribedEst.toLocaleString()}
+								{roster.kind === "ready"
+									? activeContactCount.toLocaleString()
+									: "—"}
 							</div>
 							<div
 								className="mono"
@@ -747,7 +1154,9 @@ export function AdminDashboardPage() {
 									color: "var(--ink-muted)",
 								}}
 							>
-								{subscribers.length} local + 1,420 benchmark
+								{roster.kind === "ready"
+									? `RESEND AUDIENCE // ${rosterContacts.length - activeContactCount} UNSUBSCRIBED`
+									: "NOT LOADED — CONNECT ABOVE"}
 							</div>
 						</div>
 
@@ -767,7 +1176,7 @@ export function AdminDashboardPage() {
 									fontSize: "var(--mono-size)",
 								}}
 							>
-								BROADCAST ENGAGEMENT
+								BROADCASTS
 							</div>
 							<div
 								className="mono"
@@ -778,7 +1187,7 @@ export function AdminDashboardPage() {
 									lineHeight: 1.2,
 								}}
 							>
-								{ctrPercent}% CTR
+								{liveBroadcastCount} LIVE
 							</div>
 							<div
 								className="mono"
@@ -787,7 +1196,8 @@ export function AdminDashboardPage() {
 									color: "var(--ink-muted)",
 								}}
 							>
-								{totalClicks} clicks / {totalImpressions} impressions
+								PUBLISHED IN SOURCE {"//"} {drafts.length} DRAFTS IN THIS
+								BROWSER
 							</div>
 						</div>
 
@@ -818,7 +1228,7 @@ export function AdminDashboardPage() {
 									lineHeight: 1.2,
 								}}
 							>
-								200 Tools
+								{TOOLS.length} Tools
 							</div>
 							<div
 								className="mono"
@@ -827,7 +1237,7 @@ export function AdminDashboardPage() {
 									color: "var(--ink-muted)",
 								}}
 							>
-								147 client-side WASM decoders
+								{formatCount} formats across {CATEGORIES.length} categories
 							</div>
 						</div>
 
@@ -872,13 +1282,10 @@ export function AdminDashboardPage() {
 						</div>
 					</div>
 
-					{/* Channel Distribution */}
+					{/* Audience status (channels are not stored server-side) */}
 					<div
 						style={{
-							borderWidth: "var(--rule-width)",
-							borderStyle: "solid",
-							borderColor: "var(--rule)",
-							backgroundColor: "var(--surface)",
+							...panelStyle,
 							padding: "var(--gap-sm)",
 							display: "flex",
 							flexDirection: "column",
@@ -894,7 +1301,7 @@ export function AdminDashboardPage() {
 								textTransform: "uppercase",
 							}}
 						>
-							AUDIENCE SUBSCRIPTION CHANNELS
+							RESEND AUDIENCE STATUS
 						</span>
 						<div
 							style={{
@@ -904,45 +1311,53 @@ export function AdminDashboardPage() {
 							}}
 						>
 							{(
-								["extension", "ecosystem", "releases", "security"] as const
-							).map((ch) => {
-								const count = subscribers.filter((s) =>
-									s.channels.includes(ch),
-								).length;
-								return (
+								[
+									["ACTIVE", activeContactCount],
+									["UNSUBSCRIBED", rosterContacts.length - activeContactCount],
+									["TOTAL CONTACTS", rosterContacts.length],
+								] as const
+							).map(([label, count]) => (
+								<div
+									key={label}
+									style={{
+										padding: "var(--space-base)",
+										borderWidth: "var(--rule-width)",
+										borderStyle: "solid",
+										borderColor: "var(--rule)",
+										backgroundColor: "var(--ground)",
+									}}
+								>
 									<div
-										key={ch}
+										className="meta"
 										style={{
-											padding: "var(--space-base)",
-											borderWidth: "var(--rule-width)",
-											borderStyle: "solid",
-											borderColor: "var(--rule)",
-											backgroundColor: "var(--ground)",
+											color: "var(--ink-muted)",
+											fontSize: "var(--mono-size)",
 										}}
 									>
-										<div
-											className="meta"
-											style={{
-												color: "var(--ink-muted)",
-												fontSize: "var(--mono-size)",
-												textTransform: "uppercase",
-											}}
-										>
-											{ch}
-										</div>
-										<div
-											className="mono"
-											style={{
-												fontSize: "var(--headline-size)",
-												color: "var(--ink)",
-											}}
-										>
-											{count}
-										</div>
+										{label}
 									</div>
-								);
-							})}
+									<div
+										className="mono"
+										style={{
+											fontSize: "var(--headline-size)",
+											color: "var(--ink)",
+										}}
+									>
+										{roster.kind === "ready" ? count : "—"}
+									</div>
+								</div>
+							))}
 						</div>
+						<span
+							className="mono"
+							style={{
+								fontSize: "var(--mono-size)",
+								color: "var(--ink-muted)",
+							}}
+						>
+							Subscription channels are chosen in the signup form but are not
+							stored on the server, so campaigns go to every active contact.
+						</span>
 					</div>
 				</div>
 			)}
@@ -958,6 +1373,18 @@ export function AdminDashboardPage() {
 						gap: "var(--gap-sm)",
 					}}
 				>
+					<p
+						className="mono"
+						style={{
+							fontSize: "var(--mono-size)",
+							color: "var(--ink-muted)",
+							margin: 0,
+						}}
+					>
+						SOURCE: RESEND AUDIENCE (SERVER). Every change below is confirmed by
+						the server before it is shown as done.
+					</p>
+
 					{/* Actions Strip */}
 					<div
 						style={{
@@ -968,69 +1395,36 @@ export function AdminDashboardPage() {
 							flexWrap: "wrap",
 						}}
 					>
+						<input
+							type="text"
+							placeholder="Search email..."
+							aria-label="Search subscribers by email"
+							value={subSearch}
+							onChange={(e) => setSubSearch(e.target.value)}
+							style={{ ...fieldStyle, backgroundColor: "var(--surface)" }}
+						/>
 						<div
 							style={{
 								display: "flex",
 								gap: "var(--space-base)",
 								flexWrap: "wrap",
-								flex: 1,
 							}}
 						>
-							<input
-								type="text"
-								placeholder="Search email..."
-								value={subSearch}
-								onChange={(e) => setSubSearch(e.target.value)}
-								style={{
-									padding: "calc(var(--space-base) / 2) var(--space-base)",
-									borderWidth: "var(--rule-width)",
-									borderStyle: "solid",
-									borderColor: "var(--rule)",
-									backgroundColor: "var(--surface)",
-									color: "var(--ink)",
-									fontFamily: "var(--font-mono)",
-									fontSize: "var(--mono-size)",
-									outline: "none",
-								}}
-							/>
-							<select
-								value={subChannelFilter}
-								onChange={(e) => setSubChannelFilter(e.target.value)}
-								style={{
-									padding: "calc(var(--space-base) / 2) var(--space-base)",
-									borderWidth: "var(--rule-width)",
-									borderStyle: "solid",
-									borderColor: "var(--rule)",
-									backgroundColor: "var(--surface)",
-									color: "var(--ink)",
-									fontFamily: "var(--font-mono)",
-									fontSize: "var(--mono-size)",
-									outline: "none",
-								}}
+							<button
+								type="button"
+								onClick={() => void loadRoster(adminSecret)}
+								disabled={roster.kind === "loading"}
+								style={pillButtonStyle}
 							>
-								<option value="all">All Channels</option>
-								<option value="extension">Chrome Extension</option>
-								<option value="ecosystem">Ecosystem</option>
-								<option value="releases">Releases</option>
-								<option value="security">Security</option>
-							</select>
-						</div>
-
-						<div style={{ display: "flex", gap: "var(--space-base)" }}>
+								Reload
+							</button>
 							<button
 								type="button"
 								onClick={handleExportCSV}
+								disabled={roster.kind !== "ready"}
 								style={{
-									padding: "calc(var(--space-base) / 2) var(--space-base)",
-									borderRadius: "var(--radius-pill)",
-									borderWidth: "var(--rule-width)",
-									borderStyle: "solid",
-									borderColor: "var(--rule)",
-									backgroundColor: "var(--surface)",
-									color: "var(--ink)",
-									fontFamily: "var(--font-mono)",
-									fontSize: "var(--mono-size)",
-									cursor: "pointer",
+									...pillButtonStyle,
+									opacity: roster.kind === "ready" ? 1 : 0.5,
 								}}
 							>
 								Export CSV
@@ -1038,17 +1432,10 @@ export function AdminDashboardPage() {
 							<button
 								type="button"
 								onClick={handleExportJSON}
+								disabled={roster.kind !== "ready"}
 								style={{
-									padding: "calc(var(--space-base) / 2) var(--space-base)",
-									borderRadius: "var(--radius-pill)",
-									borderWidth: "var(--rule-width)",
-									borderStyle: "solid",
-									borderColor: "var(--rule)",
-									backgroundColor: "var(--surface)",
-									color: "var(--ink)",
-									fontFamily: "var(--font-mono)",
-									fontSize: "var(--mono-size)",
-									cursor: "pointer",
+									...pillButtonStyle,
+									opacity: roster.kind === "ready" ? 1 : 0.5,
 								}}
 							>
 								Export JSON
@@ -1060,60 +1447,41 @@ export function AdminDashboardPage() {
 					<form
 						onSubmit={handleAddSubscriber}
 						style={{
+							...panelStyle,
 							display: "flex",
 							gap: "var(--space-base)",
-							borderWidth: "var(--rule-width)",
-							borderStyle: "solid",
-							borderColor: "var(--rule)",
-							backgroundColor: "var(--surface)",
 							padding: "var(--space-base)",
+							flexWrap: "wrap",
 						}}
 					>
 						<input
 							type="email"
-							placeholder="Add new subscriber email..."
+							placeholder="Add subscriber email (sends them the welcome email)..."
+							aria-label="New subscriber email"
 							value={newSubEmail}
 							onChange={(e) => setNewSubEmail(e.target.value)}
 							required
-							style={{
-								flex: 1,
-								padding: "calc(var(--space-base) / 2) var(--space-base)",
-								borderWidth: "var(--rule-width)",
-								borderStyle: "solid",
-								borderColor: "var(--rule)",
-								backgroundColor: "var(--ground)",
-								color: "var(--ink)",
-								fontFamily: "var(--font-mono)",
-								fontSize: "var(--mono-size)",
-								outline: "none",
-							}}
+							style={{ ...fieldStyle, flex: 1, minWidth: "16rem" }}
 						/>
 						<button
 							type="submit"
-							style={{
-								padding: "calc(var(--space-base) / 2) var(--gap-sm)",
-								borderRadius: "var(--radius-pill)",
-								backgroundColor: "var(--ink)",
-								color: "var(--ground)",
-								fontFamily: "var(--font-mono)",
-								fontSize: "var(--mono-size)",
-								fontWeight: 600,
-								border: "none",
-								cursor: "pointer",
-								textTransform: "uppercase",
-							}}
+							disabled={pendingEmail !== null}
+							style={primaryButtonStyle}
 						>
 							Add Subscriber ➔
 						</button>
 					</form>
 
+					{rosterNotice && (
+						<div role="status" style={noticeStyle(rosterNotice.type)}>
+							{rosterNotice.text}
+						</div>
+					)}
+
 					{/* Subscribers Table */}
 					<div
 						style={{
-							borderWidth: "var(--rule-width)",
-							borderStyle: "solid",
-							borderColor: "var(--rule)",
-							backgroundColor: "var(--surface)",
+							...panelStyle,
 							display: "flex",
 							flexDirection: "column",
 							overflowX: "auto",
@@ -1121,105 +1489,115 @@ export function AdminDashboardPage() {
 					>
 						<div
 							style={{
+								...monoText,
 								display: "grid",
-								gridTemplateColumns: "2fr 1.5fr 1fr 1fr 1fr",
+								gridTemplateColumns: "2fr 1.4fr 1fr 1.4fr",
 								padding: "var(--space-base)",
 								borderBottomWidth: "var(--rule-width)",
 								borderBottomStyle: "solid",
 								borderBottomColor: "var(--rule)",
 								backgroundColor: "var(--ground)",
-								fontFamily: "var(--font-mono)",
-								fontSize: "var(--mono-size)",
 								color: "var(--ink-muted)",
 								textTransform: "uppercase",
 							}}
 						>
 							<span>Email</span>
-							<span>Channels</span>
+							<span>Subscribed</span>
 							<span>Status</span>
-							<span>Source</span>
 							<span>Actions</span>
 						</div>
 
-						{filteredSubscribers.length === 0 ? (
+						{roster.kind !== "ready" ? (
 							<div
 								style={{
+									...monoText,
 									padding: "var(--gap-md)",
 									textAlign: "center",
 									color: "var(--ink-muted)",
-									fontFamily: "var(--font-mono)",
-									fontSize: "var(--mono-size)",
 								}}
 							>
-								No subscribers match filter.
+								{describeRoster(roster)}
+							</div>
+						) : filteredContacts.length === 0 ? (
+							<div
+								style={{
+									...monoText,
+									padding: "var(--gap-md)",
+									textAlign: "center",
+									color: "var(--ink-muted)",
+								}}
+							>
+								{rosterContacts.length === 0
+									? "THE AUDIENCE IS EMPTY — NO ONE HAS SUBSCRIBED YET."
+									: "No subscribers match this search."}
 							</div>
 						) : (
-							filteredSubscribers.map((s) => (
-								<div
-									key={s.id}
-									style={{
-										display: "grid",
-										gridTemplateColumns: "2fr 1.5fr 1fr 1fr 1fr",
-										padding: "var(--space-base)",
-										borderBottomWidth: "var(--rule-width)",
-										borderBottomStyle: "solid",
-										borderBottomColor: "var(--rule)",
-										alignItems: "center",
-										fontFamily: "var(--font-mono)",
-										fontSize: "var(--mono-size)",
-									}}
-								>
-									<span style={{ color: "var(--ink)", fontWeight: 500 }}>
-										{s.email}
-									</span>
-									<span style={{ color: "var(--ink-muted)" }}>
-										{s.channels.join(", ")}
-									</span>
-									<button
-										type="button"
-										onClick={() => handleToggleSub(s.id)}
+							filteredContacts.map((c) => {
+								const busy = pendingEmail === c.email;
+								return (
+									<div
+										key={c.email}
 										style={{
-											display: "inline-flex",
+											...monoText,
+											display: "grid",
+											gridTemplateColumns: "2fr 1.4fr 1fr 1.4fr",
+											padding: "var(--space-base)",
+											borderBottomWidth: "var(--rule-width)",
+											borderBottomStyle: "solid",
+											borderBottomColor: "var(--rule)",
 											alignItems: "center",
-											width: "fit-content",
-											padding:
-												"calc(var(--space-base) / 4) calc(var(--space-base) / 2)",
-											borderRadius: "var(--radius-pill)",
-											borderWidth: "var(--rule-width)",
-											borderStyle: "solid",
-											borderColor:
-												s.status === "active" ? "var(--accent)" : "var(--rule)",
-											backgroundColor: "transparent",
-											color:
-												s.status === "active"
-													? "var(--accent)"
-													: "var(--ink-muted)",
-											cursor: "pointer",
-											fontFamily: "var(--font-mono)",
-											fontSize: "var(--mono-size)",
+											opacity: busy ? 0.5 : 1,
 										}}
 									>
-										{s.status}
-									</button>
-									<span style={{ color: "var(--ink-muted)" }}>{s.source}</span>
-									<div>
-										<button
-											type="button"
-											onClick={() => handleDeleteSub(s.id, s.email)}
+										<span style={{ color: "var(--ink)", fontWeight: 500 }}>
+											{c.email}
+										</span>
+										<span style={{ color: "var(--ink-muted)" }}>
+											{c.createdAt ? c.createdAt.slice(0, 10) : "—"}
+										</span>
+										<span
 											style={{
-												background: "transparent",
-												border: "none",
-												color: "var(--ink-muted)",
-												cursor: "pointer",
-												fontFamily: "var(--font-mono)",
-												fontSize: "var(--mono-size)",
+												color: c.unsubscribed
+													? "var(--ink-muted)"
+													: "var(--accent)",
 											}}
 										>
-											[delete]
-										</button>
+											{c.unsubscribed ? "UNSUBSCRIBED" : "ACTIVE"}
+										</span>
+										<div
+											style={{
+												display: "flex",
+												gap: "var(--space-base)",
+												flexWrap: "wrap",
+											}}
+										>
+											<button
+												type="button"
+												disabled={pendingEmail !== null}
+												onClick={() =>
+													void runSubscriberAction(
+														c.unsubscribed ? "resubscribe" : "unsubscribe",
+														c.email,
+													)
+												}
+												style={textButtonStyle}
+											>
+												{c.unsubscribed ? "[resubscribe]" : "[unsubscribe]"}
+											</button>
+											<button
+												type="button"
+												disabled={pendingEmail !== null}
+												onClick={() =>
+													void runSubscriberAction("remove", c.email)
+												}
+												style={textButtonStyle}
+											>
+												[remove]
+											</button>
+										</div>
 									</div>
-								</div>
-							))
+								);
+							})
 						)}
 					</div>
 				</div>
@@ -1259,7 +1637,7 @@ export function AdminDashboardPage() {
 								textTransform: "uppercase",
 							}}
 						>
-							PUSH NEW SITE-WIDE BROADCAST {"//"} ANNOUNCEMENT BANNER
+							COMPOSE BROADCAST DRAFT {"//"} PREVIEWS IN THIS BROWSER ONLY
 						</span>
 
 						<div
@@ -1482,88 +1860,72 @@ export function AdminDashboardPage() {
 								textTransform: "uppercase",
 							}}
 						>
-							Push Live Broadcast ➔
+							Save Draft ➔
 						</button>
 					</form>
 
-					{/* Broadcasts List */}
+					{/* Published broadcasts: committed source, what every visitor sees */}
 					<div
 						style={{
-							borderWidth: "var(--rule-width)",
-							borderStyle: "solid",
-							borderColor: "var(--rule)",
-							backgroundColor: "var(--surface)",
+							...panelStyle,
 							display: "flex",
 							flexDirection: "column",
 						}}
 					>
 						<div
 							style={{
+								...monoText,
 								padding: "var(--space-base)",
 								borderBottomWidth: "var(--rule-width)",
 								borderBottomStyle: "solid",
 								borderBottomColor: "var(--rule)",
-								fontFamily: "var(--font-mono)",
-								fontSize: "var(--mono-size)",
 								color: "var(--ink-muted)",
 							}}
 						>
-							ACTIVE BROADCASTS REGISTRY
+							PUBLISHED {"//"} WHAT EVERY VISITOR SEES (PUBLISHED_BROADCASTS IN
+							src/lib/broadcasts.ts, CHANGES ONLY THROUGH A DEPLOY)
 						</div>
-
-						{broadcasts.map((bc) => (
+						{PUBLISHED_BROADCASTS.length === 0 ? (
 							<div
-								key={bc.id}
 								style={{
+									...monoText,
 									padding: "var(--gap-sm)",
-									borderBottomWidth: "var(--rule-width)",
-									borderBottomStyle: "solid",
-									borderBottomColor: "var(--rule)",
-									display: "flex",
-									justifyContent: "space-between",
-									alignItems: "flex-start",
-									gap: "var(--gap-sm)",
-									flexWrap: "wrap",
+									color: "var(--ink-muted)",
 								}}
 							>
+								Nothing published.
+							</div>
+						) : (
+							PUBLISHED_BROADCASTS.map((bc) => (
 								<div
+									key={bc.id}
 									style={{
+										padding: "var(--gap-sm)",
+										borderBottomWidth: "var(--rule-width)",
+										borderBottomStyle: "solid",
+										borderBottomColor: "var(--rule)",
 										display: "flex",
 										flexDirection: "column",
 										gap: "calc(var(--space-base) / 2)",
-										flex: 1,
 									}}
 								>
-									<div
+									<span
+										className="mono"
 										style={{
-											display: "flex",
-											gap: "var(--space-base)",
-											alignItems: "center",
+											color:
+												bc.level === "accent" ? "var(--accent)" : "var(--ink)",
+											fontWeight: 600,
+											fontSize: "var(--mono-size)",
 										}}
 									>
+										[{bc.type.toUpperCase()}] {bc.title}{" "}
 										<span
-											className="mono"
-											style={{
-												color:
-													bc.level === "accent"
-														? "var(--accent)"
-														: "var(--ink)",
-												fontWeight: 600,
-												fontSize: "var(--mono-size)",
-											}}
+											style={{ color: "var(--ink-muted)", fontWeight: 400 }}
 										>
-											[{bc.type.toUpperCase()}] {bc.title}
+											{"//"} {bc.active ? "LIVE" : "INACTIVE"} {"//"} TARGET:{" "}
+											{bc.target.toUpperCase()}
 										</span>
-										<span
-											className="mono"
-											style={{
-												fontSize: "var(--mono-size)",
-												color: "var(--ink-muted)",
-											}}
-										>
-											Target: {bc.target}
-										</span>
-									</div>
+									</span>
 									<p
 										style={{
 											fontSize: "var(--mono-size)",
@@ -1573,65 +1935,176 @@ export function AdminDashboardPage() {
 									>
 										{bc.content}
 									</p>
-									<div
-										className="mono"
-										style={{
-											fontSize: "var(--mono-size)",
-											color: "var(--ink-muted)",
-										}}
-									>
-										Metrics: {bc.impressions} impressions, {bc.clicks} clicks (
-										{bc.impressions > 0
-											? ((bc.clicks / bc.impressions) * 100).toFixed(1)
-											: "0"}
-										% CTR)
-									</div>
 								</div>
+							))
+						)}
+					</div>
 
+					{/* Drafts: this browser only */}
+					<div
+						style={{
+							...panelStyle,
+							display: "flex",
+							flexDirection: "column",
+						}}
+					>
+						<div
+							style={{
+								...monoText,
+								padding: "var(--space-base)",
+								borderBottomWidth: "var(--rule-width)",
+								borderBottomStyle: "solid",
+								borderBottomColor: "var(--rule)",
+								color: "var(--ink-muted)",
+							}}
+						>
+							DRAFTS {"//"} THIS BROWSER ONLY ({previewingDraftCount} PREVIEWING
+							HERE). NO VISITOR SEES A DRAFT UNTIL ITS SNIPPET IS DEPLOYED.
+						</div>
+						{snippetNotice && (
+							<div
+								role="status"
+								style={{
+									...noticeStyle("success"),
+									margin: "var(--space-base)",
+								}}
+							>
+								{snippetNotice}
+							</div>
+						)}
+						{drafts.length === 0 ? (
+							<div
+								style={{
+									...monoText,
+									padding: "var(--gap-sm)",
+									color: "var(--ink-muted)",
+								}}
+							>
+								No drafts in this browser.
+							</div>
+						) : (
+							drafts.map((bc) => (
 								<div
+									key={bc.id}
 									style={{
+										padding: "var(--gap-sm)",
+										borderBottomWidth: "var(--rule-width)",
+										borderBottomStyle: "solid",
+										borderBottomColor: "var(--rule)",
 										display: "flex",
+										flexDirection: "column",
 										gap: "var(--space-base)",
-										alignItems: "center",
 									}}
 								>
-									<button
-										type="button"
-										onClick={() => handleToggleBroadcast(bc.id)}
+									<div
 										style={{
-											padding: "calc(var(--space-base) / 4) var(--space-base)",
-											borderRadius: "var(--radius-pill)",
-											borderWidth: "var(--rule-width)",
-											borderStyle: "solid",
-											borderColor: bc.active ? "var(--accent)" : "var(--rule)",
-											backgroundColor: bc.active
-												? "var(--ground)"
-												: "transparent",
-											color: bc.active ? "var(--accent)" : "var(--ink-muted)",
-											fontFamily: "var(--font-mono)",
-											fontSize: "var(--mono-size)",
-											cursor: "pointer",
+											display: "flex",
+											justifyContent: "space-between",
+											alignItems: "flex-start",
+											gap: "var(--gap-sm)",
+											flexWrap: "wrap",
 										}}
 									>
-										{bc.active ? "ACTIVE" : "PAUSED"}
-									</button>
-									<button
-										type="button"
-										onClick={() => handleDeleteBroadcast(bc.id)}
-										style={{
-											background: "transparent",
-											border: "none",
-											color: "var(--ink-muted)",
-											cursor: "pointer",
-											fontFamily: "var(--font-mono)",
-											fontSize: "var(--mono-size)",
-										}}
-									>
-										[delete]
-									</button>
+										<div
+											style={{
+												display: "flex",
+												flexDirection: "column",
+												gap: "calc(var(--space-base) / 2)",
+												flex: 1,
+											}}
+										>
+											<span
+												className="mono"
+												style={{
+													color: "var(--ink)",
+													fontWeight: 600,
+													fontSize: "var(--mono-size)",
+												}}
+											>
+												DRAFT — THIS BROWSER ONLY {"//"} [
+												{bc.type.toUpperCase()}] {bc.title}
+											</span>
+											<span
+												className="mono"
+												style={{
+													fontSize: "var(--mono-size)",
+													color: "var(--ink-muted)",
+												}}
+											>
+												TARGET: {bc.target.toUpperCase()}
+											</span>
+											<p
+												style={{
+													fontSize: "var(--mono-size)",
+													color: "var(--ink-muted)",
+													margin: 0,
+												}}
+											>
+												{bc.content}
+											</p>
+										</div>
+										<div
+											style={{
+												display: "flex",
+												gap: "var(--space-base)",
+												alignItems: "center",
+												flexWrap: "wrap",
+											}}
+										>
+											<button
+												type="button"
+												onClick={() => handleToggleDraft(bc.id)}
+												aria-pressed={bc.active}
+												style={{
+													...pillButtonStyle,
+													borderColor: bc.active
+														? "var(--accent)"
+														: "var(--rule)",
+													color: bc.active
+														? "var(--accent)"
+														: "var(--ink-muted)",
+												}}
+											>
+												{bc.active ? "PREVIEWING HERE" : "PREVIEW OFF"}
+											</button>
+											<button
+												type="button"
+												onClick={() => void handleCopySnippet(bc)}
+												style={pillButtonStyle}
+											>
+												Copy Publish Snippet
+											</button>
+											<button
+												type="button"
+												onClick={() => handleDeleteDraft(bc.id)}
+												style={textButtonStyle}
+											>
+												[delete]
+											</button>
+										</div>
+									</div>
+									{openSnippetId === bc.id && (
+										<pre
+											style={{
+												...monoText,
+												margin: 0,
+												padding: "var(--space-base)",
+												backgroundColor: "var(--ground)",
+												borderWidth: "var(--rule-width)",
+												borderStyle: "solid",
+												borderColor: "var(--rule)",
+												color: "var(--ink)",
+												whiteSpace: "pre-wrap",
+												wordBreak: "break-word",
+												userSelect: "all",
+											}}
+										>
+											{buildPublishSnippet(bc)}
+										</pre>
+									)}
 								</div>
-							</div>
-						))}
+							))
+						)}
 					</div>
 				</div>
 			)}
@@ -1798,10 +2271,7 @@ export function AdminDashboardPage() {
 					<form
 						onSubmit={handleSendCampaign}
 						style={{
-							borderWidth: "var(--rule-width)",
-							borderStyle: "solid",
-							borderColor: "var(--rule)",
-							backgroundColor: "var(--surface)",
+							...panelStyle,
 							padding: "var(--gap-md)",
 							display: "flex",
 							flexDirection: "column",
@@ -1827,232 +2297,132 @@ export function AdminDashboardPage() {
 								margin: 0,
 							}}
 						>
-							Sends via Resend from your @convrtr.mreshank.com domain. Real
-							sends go only to active local subscribers (benchmark 1,420 is
-							display-only). Server caps at 500 recipients per dispatch.
+							The server picks the recipients: every active contact in the
+							Resend audience. Each email carries a one-click unsubscribe link.
+							Step one is a dry run that only counts recipients; nothing sends
+							until you confirm.
 						</p>
-
-						<div>
-							<label
-								htmlFor="campaign-audience"
-								className="meta"
-								style={{
-									color: "var(--ink-muted)",
-									fontSize: "var(--mono-size)",
-									display: "block",
-									marginBottom: "calc(var(--space-base) / 4)",
-								}}
-							>
-								Target Audience
-							</label>
-							<select
-								id="campaign-audience"
-								value={campaignAudience}
-								onChange={(e) => setCampaignAudience(e.target.value)}
-								style={{
-									padding: "calc(var(--space-base) / 2) var(--space-base)",
-									borderWidth: "var(--rule-width)",
-									borderStyle: "solid",
-									borderColor: "var(--rule)",
-									backgroundColor: "var(--ground)",
-									color: "var(--ink)",
-									fontFamily: "var(--font-mono)",
-									fontSize: "var(--mono-size)",
-								}}
-							>
-								<option value="extension">
-									Extension Updates (
-									{
-										subscribers.filter(
-											(s) =>
-												s.status === "active" &&
-												s.channels.includes("extension"),
-										).length
-									}{" "}
-									real recipients)
-								</option>
-								<option value="all">
-									All Ecosystem Subscribers (
-									{subscribers.filter((s) => s.status === "active").length} real
-									recipients)
-								</option>
-							</select>
-						</div>
 
 						<input
 							type="text"
 							placeholder="Subject line (e.g. convrtr for Chrome is Live on Web Store)"
+							aria-label="Campaign subject"
 							value={campaignSubject}
 							onChange={(e) => setCampaignSubject(e.target.value)}
 							required
-							style={{
-								padding: "calc(var(--space-base) / 2) var(--space-base)",
-								borderWidth: "var(--rule-width)",
-								borderStyle: "solid",
-								borderColor: "var(--rule)",
-								backgroundColor: "var(--ground)",
-								color: "var(--ink)",
-								fontFamily: "var(--font-mono)",
-								fontSize: "var(--mono-size)",
-								outline: "none",
-							}}
+							style={fieldStyle}
 						/>
 
 						<textarea
 							placeholder="Write announcement body in markdown..."
+							aria-label="Campaign body"
 							value={campaignBody}
 							onChange={(e) => setCampaignBody(e.target.value)}
 							required
 							rows={6}
 							style={{
+								...fieldStyle,
 								padding: "var(--space-base)",
-								borderWidth: "var(--rule-width)",
-								borderStyle: "solid",
-								borderColor: "var(--rule)",
-								backgroundColor: "var(--ground)",
-								color: "var(--ink)",
-								fontFamily: "var(--font-mono)",
-								fontSize: "var(--mono-size)",
-								outline: "none",
 								resize: "vertical",
 							}}
 						/>
 
-						<div>
-							<label
-								htmlFor="admin-api-secret"
-								className="meta"
-								style={{
-									color: "var(--ink-muted)",
-									fontSize: "var(--mono-size)",
-									display: "block",
-									marginBottom: "calc(var(--space-base) / 4)",
-								}}
-							>
-								ADMIN_API_SECRET (Bearer — session only, never committed)
-							</label>
-							<input
-								id="admin-api-secret"
-								type="password"
-								placeholder="Paste ADMIN_API_SECRET from Vercel env"
-								value={campaignSecret}
-								onChange={(e) => setCampaignSecret(e.target.value)}
-								required
-								style={{
-									width: "100%",
-									padding: "calc(var(--space-base) / 2) var(--space-base)",
-									borderWidth: "var(--rule-width)",
-									borderStyle: "solid",
-									borderColor: "var(--rule)",
-									backgroundColor: "var(--ground)",
-									color: "var(--ink)",
-									fontFamily: "var(--font-mono)",
-									fontSize: "var(--mono-size)",
-									outline: "none",
-								}}
-							/>
-						</div>
-
 						{campaignStatus && (
-							<div
-								role="status"
-								style={{
-									padding: "calc(var(--space-base) / 2) var(--space-base)",
-									borderWidth: "var(--rule-width)",
-									borderStyle: "solid",
-									borderColor:
-										campaignStatus.type === "success"
-											? "var(--accent)"
-											: "var(--rule-strong)",
-									color:
-										campaignStatus.type === "success"
-											? "var(--accent)"
-											: "var(--ink)",
-									fontFamily: "var(--font-mono)",
-									fontSize: "var(--mono-size)",
-								}}
-							>
+							<div role="status" style={noticeStyle(campaignStatus.type)}>
 								{campaignStatus.text}
 							</div>
 						)}
 
-						<button
-							type="submit"
-							disabled={campaignSending}
+						<div
 							style={{
-								alignSelf: "flex-start",
-								padding: "var(--space-base) var(--gap-md)",
-								borderRadius: "var(--radius-pill)",
-								backgroundColor: "var(--ink)",
-								color: "var(--ground)",
-								fontFamily: "var(--font-mono)",
-								fontSize: "var(--mono-size)",
-								fontWeight: 600,
-								border: "none",
-								cursor: campaignSending ? "wait" : "pointer",
-								textTransform: "uppercase",
-								opacity: campaignSending ? 0.6 : 1,
+								display: "flex",
+								gap: "var(--space-base)",
+								flexWrap: "wrap",
+								alignItems: "center",
 							}}
 						>
-							{campaignSending
-								? "Dispatching via Resend…"
-								: "Send Campaign via Resend ➔"}
-						</button>
+							<button
+								type="submit"
+								disabled={campaignBusy !== "idle"}
+								style={{
+									...primaryButtonStyle,
+									padding: "var(--space-base) var(--gap-md)",
+									cursor: campaignBusy !== "idle" ? "wait" : "pointer",
+									opacity: campaignBusy !== "idle" ? 0.6 : 1,
+								}}
+							>
+								{campaignBusy === "checking"
+									? "Counting recipients…"
+									: campaignBusy === "sending"
+										? "Dispatching via Resend…"
+										: campaignIsPrepared && campaignPrepared
+											? `Confirm: Send to ${campaignPrepared.recipients} recipients ➔`
+											: "Dry Run: Count Recipients ➔"}
+							</button>
+							{campaignIsPrepared && campaignBusy === "idle" && (
+								<button
+									type="button"
+									onClick={() => {
+										setCampaignPrepared(null);
+										setCampaignStatus(null);
+									}}
+									style={textButtonStyle}
+								>
+									[cancel]
+								</button>
+							)}
+						</div>
 					</form>
 
 					{/* Campaign History Log */}
 					<div
 						style={{
-							borderWidth: "var(--rule-width)",
-							borderStyle: "solid",
-							borderColor: "var(--rule)",
-							backgroundColor: "var(--surface)",
+							...panelStyle,
 							display: "flex",
 							flexDirection: "column",
 						}}
 					>
 						<div
 							style={{
+								...monoText,
 								padding: "var(--space-base)",
 								borderBottomWidth: "var(--rule-width)",
 								borderBottomStyle: "solid",
 								borderBottomColor: "var(--rule)",
-								fontFamily: "var(--font-mono)",
-								fontSize: "var(--mono-size)",
 								color: "var(--ink-muted)",
 							}}
 						>
-							RECENT CAMPAIGN LOGS
+							CAMPAIGNS DISPATCHED IN THIS TAB (NOT PERSISTED)
 						</div>
 						{campaignLogs.length === 0 ? (
 							<div
 								style={{
+									...monoText,
 									padding: "var(--gap-sm)",
-									fontFamily: "var(--font-mono)",
-									fontSize: "var(--mono-size)",
 									color: "var(--ink-muted)",
 								}}
 							>
-								No campaigns dispatched in current session.
+								No campaigns dispatched in this session.
 							</div>
 						) : (
 							campaignLogs.map((log) => (
 								<div
 									key={log.date}
 									style={{
+										...monoText,
 										padding: "var(--space-base)",
 										borderBottomWidth: "var(--rule-width)",
 										borderBottomStyle: "solid",
 										borderBottomColor: "var(--rule)",
 										display: "flex",
 										justifyContent: "space-between",
-										fontFamily: "var(--font-mono)",
-										fontSize: "var(--mono-size)",
+										gap: "var(--space-base)",
+										flexWrap: "wrap",
 									}}
 								>
 									<span style={{ color: "var(--ink)" }}>{log.subject}</span>
 									<span style={{ color: "var(--ink-muted)" }}>
-										{log.recipients} recipients {"//"} {log.date}
+										{log.outcome} {"//"} {log.recipients} sent {"//"} {log.date}
 									</span>
 								</div>
 							))
@@ -2062,7 +2432,7 @@ export function AdminDashboardPage() {
 			)}
 
 			{/* ============================================================= */}
-			{/* TAB 6: SECURITY AUDIT LOG */}
+			{/* TAB 6: SUPPORT TICKETS */}
 			{/* ============================================================= */}
 			{activeTab === "tickets" && (
 				<div
@@ -2095,8 +2465,8 @@ export function AdminDashboardPage() {
 								color: "var(--ink-muted)",
 							}}
 						>
-							SUPPORT TICKETS (AUTO{" "}
-							{tickets.filter((t) => t.origin === "auto").length} // USER{" "}
+							TICKETS FILED FROM THIS BROWSER (AUTO{" "}
+							{tickets.filter((t) => t.origin === "auto").length} {"//"} USER{" "}
 							{tickets.filter((t) => t.origin === "user").length})
 						</span>
 						<div
@@ -2115,8 +2485,7 @@ export function AdminDashboardPage() {
 									border: "var(--rule-width) solid var(--rule)",
 									color: "var(--ink)",
 									cursor: "pointer",
-									padding:
-										"calc(var(--space-base) / 2) var(--space-base)",
+									padding: "calc(var(--space-base) / 2) var(--space-base)",
 								}}
 							>
 								REFRESH
@@ -2127,7 +2496,7 @@ export function AdminDashboardPage() {
 									clearTickets();
 									setTickets([]);
 									setExpandedTicketId(null);
-									logAction("Cleared support ticket queue");
+									logAction("Cleared this browser's ticket list");
 								}}
 								style={{
 									fontFamily: "var(--font-mono)",
@@ -2136,25 +2505,48 @@ export function AdminDashboardPage() {
 									border: "var(--rule-width) solid var(--rule)",
 									color: "var(--ink-muted)",
 									cursor: "pointer",
-									padding:
-										"calc(var(--space-base) / 2) var(--space-base)",
+									padding: "calc(var(--space-base) / 2) var(--space-base)",
 								}}
 							>
 								CLEAR ALL
 							</button>
 						</div>
 					</div>
+					<div
+						style={{
+							...monoText,
+							padding: "var(--space-base)",
+							borderBottomWidth: "var(--rule-width)",
+							borderBottomStyle: "solid",
+							borderBottomColor: "var(--rule)",
+							color: "var(--ink-muted)",
+							display: "flex",
+							flexDirection: "column",
+							gap: "calc(var(--space-base) / 2)",
+						}}
+					>
+						<span>
+							This list only holds tickets raised in THIS browser. Tickets from
+							every visitor are delivered by email to the maintainer inbox — the
+							inbox is the complete record, not this list.
+						</span>
+						<span>
+							EMAIL STATUS: SENT = DELIVERED TO THE INBOX {"//"} QUEUED =
+							DELIVERY FAILED, SAVED AND RETRIED AUTOMATICALLY {"//"} THROTTLED
+							= LEGACY, SKIPPED BY AN OLDER BUILD'S HOURLY LIMIT (EVERY FAILURE
+							IS NOW SENT) {"//"} FAILED = NOT DELIVERED {"//"} LOCAL-ONLY =
+							NEVER SENT.
+						</span>
+					</div>
 					{tickets.length === 0 && (
 						<div
 							style={{
+								...monoText,
 								padding: "var(--gap-md)",
-								fontFamily: "var(--font-mono)",
-								fontSize: "var(--mono-size)",
 								color: "var(--ink-muted)",
 							}}
 						>
-							QUEUE EMPTY -- no failures auto-filed and no visitor tickets
-							yet on this device.
+							NO TICKETS IN THIS BROWSER.
 						</div>
 					)}
 					{tickets.map((ticket) => {
@@ -2179,8 +2571,7 @@ export function AdminDashboardPage() {
 										display: "flex",
 										justifyContent: "space-between",
 										gap: "var(--space-base)",
-										padding:
-											"calc(var(--space-base) / 2) var(--space-base)",
+										padding: "calc(var(--space-base) / 2) var(--space-base)",
 										background: "transparent",
 										border: "none",
 										cursor: "pointer",
@@ -2208,7 +2599,7 @@ export function AdminDashboardPage() {
 											whiteSpace: "nowrap",
 										}}
 									>
-										{ticket.email.toUpperCase()} {"//"}{" "}
+										EMAIL {ticket.email.toUpperCase()} {"//"}{" "}
 										{new Date(ticket.createdAt).toISOString()}
 									</span>
 								</button>
@@ -2278,7 +2669,8 @@ export function AdminDashboardPage() {
 							color: "var(--ink-muted)",
 						}}
 					>
-						IMMUTABLE LOCAL AUDIT TRAIL (LAST 50 EVENTS)
+						SESSION ACTION LOG {"//"} THIS TAB ONLY, NOT PERSISTED (LAST 50
+						EVENTS)
 					</div>
 					{auditLogs.map((log) => (
 						<div

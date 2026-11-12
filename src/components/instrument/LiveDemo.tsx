@@ -128,6 +128,13 @@ export function LiveDemo({ toolId, sampleId, presetId }: Props) {
 		const start = performance.now();
 		try {
 			const response = await fetch(sample.source);
+			// A missing sample answers with an HTML 404 page; converting those
+			// bytes would fail later with a misleading decoder error.
+			if (!response.ok) {
+				throw new Error(
+					`Sample ${sample.source} unavailable (HTTP ${response.status})`,
+				);
+			}
 			const input = await response.arrayBuffer();
 			// Captured now, not after `runJob`: `postMessage` below transfers
 			// `input` to the worker rather than copying it, which detaches it on

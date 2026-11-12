@@ -1,11 +1,22 @@
 /**
- * Broadcasts, Alerts & Notification System.
+ * Broadcasts: site-wide banners, popups, toasts and reminders.
  *
- * Enables Super Admins to push, track, and manage:
- * - Top-level announcement banners (e.g. Chrome Extension live + release radar)
- * - Modal alerts & popups
- * - Floating notification toasts
- * - System updates and release reminders
+ * There is no shared backend store for broadcasts. Earlier builds kept the
+ * whole list in each visitor's own localStorage, seeded with two messages
+ * carrying made-up impression and click counts, so a broadcast the admin
+ * "pushed live" from the dashboard existed only in the admin's browser while
+ * the dashboard implied every visitor saw it.
+ *
+ * The model is now explicit:
+ * - `PUBLISHED_BROADCASTS` is committed source. It is the only list real
+ *   visitors ever see, and it changes only through a deploy.
+ * - The admin dashboard composes DRAFTS. A draft lives in the admin's own
+ *   browser, previews there (flagged as a draft), and is published by
+ *   copying its snippet into `PUBLISHED_BROADCASTS` and deploying.
+ *
+ * No impression or click counters exist: the product makes no remote
+ * telemetry calls, so any number shown would be either per-browser noise or
+ * invented.
  */
 
 export type BroadcastType = "banner" | "popup" | "toast" | "reminder";
@@ -26,16 +37,16 @@ export interface BroadcastMessage {
 	};
 	createdAt: number;
 	expiresAt?: number;
-	impressions: number;
-	clicks: number;
 	dismissible: boolean;
+	/** Set only on browser-local drafts; never on published entries. */
+	draft?: true;
 }
 
-const STORAGE_KEY = "convrtr_broadcast_messages";
-const DISMISSED_KEY = "convrtr_dismissed_broadcasts";
-
-// Default system announcements
-const INITIAL_BROADCASTS: BroadcastMessage[] = [
+/**
+ * The broadcasts every visitor sees. Publish a dashboard draft by pasting its
+ * "COPY PUBLISH SNIPPET" output into this array and deploying.
+ */
+export const PUBLISHED_BROADCASTS: readonly BroadcastMessage[] = [
 	{
 		id: "broadcast-ext-live-02",
 		type: "banner",
@@ -49,167 +60,208 @@ const INITIAL_BROADCASTS: BroadcastMessage[] = [
 			label: "GET RELEASE UPDATES ↗",
 			href: "#extension-waitlist",
 		},
-		createdAt: Date.now() - 86400000 * 2,
-		impressions: 4892,
-		clicks: 614,
-		dismissible: true,
-	},
-	{
-		id: "broadcast-engine-release-02",
-		type: "banner",
-		title: "CORE ENGINE V0.2.1",
-		content:
-			"200 dedicated tools running 100% client-side WebAssembly with zero server telemetry.",
-		level: "info",
-		target: "convert",
-		active: false,
-		cta: {
-			label: "HOW IT WORKS ➔",
-			href: "/how-it-works",
-		},
-		createdAt: Date.now() - 86400000 * 7,
-		impressions: 1204,
-		clicks: 89,
+		createdAt: Date.UTC(2026, 8, 26),
 		dismissible: true,
 	},
 ];
 
-export function getBroadcasts(): BroadcastMessage[] {
-	if (typeof window === "undefined") return [...INITIAL_BROADCASTS];
+const DRAFTS_KEY = "convrtr_broadcast_drafts_v1";
+const DISMISSED_KEY = "convrtr_dismissed_broadcasts";
+/**
+ * Pre-split storage key. It held the seeded list (with fake metrics) for
+ * every visitor, plus anything the admin created in their own browser.
+ */
+const LEGACY_STORE_KEY = "convrtr_broadcast_messages";
+/** Ids that only ever came from the old seed, never from an admin. */
+const LEGACY_SEED_IDS = new Set([
+	"broadcast-ext-launch-01",
+	"broadcast-ext-live-01",
+	"broadcast-ext-live-02",
+	"broadcast-engine-release-02",
+]);
+
+function storage(): Storage | null {
+	if (typeof window === "undefined") return null;
 	try {
-		const raw = localStorage.getItem(STORAGE_KEY);
-		if (!raw) {
-			localStorage.setItem(STORAGE_KEY, JSON.stringify(INITIAL_BROADCASTS));
-			return [...INITIAL_BROADCASTS];
-		}
-		const parsed = JSON.parse(raw);
-		if (Array.isArray(parsed)) {
-			// Migrate stale pre-launch / wordy banners cached in returning
-			// visitors. Old IDs `broadcast-ext-launch-01` ("launching soon /
-			// waitlist") and `broadcast-ext-live-01` (two-line content) are
-			// replaced by `broadcast-ext-live-02` so the live copy shows.
-			const hasStale = (parsed as BroadcastMessage[]).some(
-				(m) =>
-					m?.id === "broadcast-ext-launch-01" ||
-					m?.id === "broadcast-ext-live-01",
-			);
-			if (hasStale) {
-				const migrated = (parsed as BroadcastMessage[]).filter(
-					(m) =>
-						m?.id !== "broadcast-ext-launch-01" &&
-						m?.id !== "broadcast-ext-live-01",
-				);
-				if (!migrated.some((m) => m?.id === "broadcast-ext-live-02")) {
-					migrated.unshift(...INITIAL_BROADCASTS);
-				}
-				localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated));
-				return migrated;
-			}
-			return parsed as BroadcastMessage[];
-		}
+		return window.localStorage;
 	} catch {
-		// LocalStorage access restricted
+		return null;
 	}
-	return [...INITIAL_BROADCASTS];
 }
 
-export function saveBroadcasts(messages: BroadcastMessage[]): void {
-	if (typeof window === "undefined") return;
+function isBroadcast(value: unknown): value is BroadcastMessage {
+	if (!value || typeof value !== "object") return false;
+	const v = value as Record<string, unknown>;
+	return (
+		typeof v.id === "string" &&
+		typeof v.title === "string" &&
+		typeof v.content === "string"
+	);
+}
+
+/** Strips fields that must never travel with a broadcast (old fake metrics). */
+function normalizeDraft(input: BroadcastMessage): BroadcastMessage {
+	const {
+		impressions: _impressions,
+		clicks: _clicks,
+		...rest
+	} = input as BroadcastMessage & { impressions?: unknown; clicks?: unknown };
+	return { ...rest, draft: true };
+}
+
+/**
+ * One-time move off the legacy key: seeded copies are dropped (so stale
+ * storage can never override the published list or resurrect fake numbers),
+ * and anything an admin actually created there becomes a draft.
+ */
+function migrateLegacyStore(store: Storage): BroadcastMessage[] {
+	let raw: string | null = null;
 	try {
-		localStorage.setItem(STORAGE_KEY, JSON.stringify(messages));
+		raw = store.getItem(LEGACY_STORE_KEY);
+	} catch {
+		return [];
+	}
+	if (raw === null) return [];
+	let carried: BroadcastMessage[] = [];
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (Array.isArray(parsed)) {
+			carried = parsed
+				.filter(isBroadcast)
+				.filter((m) => !LEGACY_SEED_IDS.has(m.id))
+				.map(normalizeDraft);
+		}
+	} catch {
+		// Corrupt legacy entry: nothing worth carrying.
+	}
+	try {
+		store.removeItem(LEGACY_STORE_KEY);
+	} catch {
+		// Storage locked; migration retries next read.
+	}
+	return carried;
+}
+
+/** Drafts composed in this browser. Never visible to any other visitor. */
+export function getDraftBroadcasts(): BroadcastMessage[] {
+	const store = storage();
+	if (!store) return [];
+	const migrated = migrateLegacyStore(store);
+	let drafts: BroadcastMessage[] = [];
+	try {
+		const raw = store.getItem(DRAFTS_KEY);
+		const parsed: unknown = raw ? JSON.parse(raw) : [];
+		if (Array.isArray(parsed)) {
+			drafts = parsed.filter(isBroadcast).map(normalizeDraft);
+		}
+	} catch {
+		drafts = [];
+	}
+	if (migrated.length > 0) {
+		const known = new Set(drafts.map((d) => d.id));
+		drafts = [...migrated.filter((m) => !known.has(m.id)), ...drafts];
+		saveDraftBroadcasts(drafts);
+	}
+	return drafts;
+}
+
+export function saveDraftBroadcasts(drafts: BroadcastMessage[]): void {
+	const store = storage();
+	if (!store) return;
+	try {
+		store.setItem(DRAFTS_KEY, JSON.stringify(drafts.map(normalizeDraft)));
 	} catch {
 		// Storage error
 	}
 }
 
-export function createBroadcast(
-	input: Omit<BroadcastMessage, "id" | "createdAt" | "impressions" | "clicks">,
+export function createDraftBroadcast(
+	input: Omit<BroadcastMessage, "id" | "createdAt" | "draft">,
 ): BroadcastMessage {
-	const messages = getBroadcasts();
-	const newMsg: BroadcastMessage = {
+	const draft: BroadcastMessage = {
 		...input,
 		id: `bc-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`,
 		createdAt: Date.now(),
-		impressions: 0,
-		clicks: 0,
+		draft: true,
 	};
-	messages.unshift(newMsg);
-	saveBroadcasts(messages);
-	return newMsg;
+	saveDraftBroadcasts([draft, ...getDraftBroadcasts()]);
+	return draft;
 }
 
-export function toggleBroadcastActive(id: string): void {
-	const messages = getBroadcasts();
-	const msg = messages.find((m) => m.id === id);
-	if (msg) {
-		msg.active = !msg.active;
-		saveBroadcasts(messages);
-	}
+/** Toggles whether a draft previews in this browser. */
+export function toggleDraftPreview(id: string): void {
+	saveDraftBroadcasts(
+		getDraftBroadcasts().map((d) =>
+			d.id === id ? { ...d, active: !d.active } : d,
+		),
+	);
 }
 
-export function deleteBroadcast(id: string): void {
-	const messages = getBroadcasts().filter((m) => m.id !== id);
-	saveBroadcasts(messages);
+export function deleteDraftBroadcast(id: string): void {
+	saveDraftBroadcasts(getDraftBroadcasts().filter((d) => d.id !== id));
 }
 
-export function trackBroadcastImpression(id: string): void {
-	if (typeof window === "undefined") return;
-	const messages = getBroadcasts();
-	const msg = messages.find((m) => m.id === id);
-	if (msg) {
-		msg.impressions = (msg.impressions || 0) + 1;
-		saveBroadcasts(messages);
-	}
-}
-
-export function trackBroadcastClick(id: string): void {
-	if (typeof window === "undefined") return;
-	const messages = getBroadcasts();
-	const msg = messages.find((m) => m.id === id);
-	if (msg) {
-		msg.clicks = (msg.clicks || 0) + 1;
-		saveBroadcasts(messages);
-	}
+/**
+ * The object literal to paste into `PUBLISHED_BROADCASTS`. JSON is a valid
+ * TypeScript object literal, so the snippet pastes without edits.
+ */
+export function buildPublishSnippet(draft: BroadcastMessage): string {
+	const { draft: _draft, ...published } = normalizeDraft(draft);
+	return `${JSON.stringify({ ...published, active: true }, null, "\t")},`;
 }
 
 export function getDismissedBroadcastIds(): string[] {
-	if (typeof window === "undefined") return [];
+	const store = storage();
+	if (!store) return [];
 	try {
-		const raw = localStorage.getItem(DISMISSED_KEY);
+		const raw = store.getItem(DISMISSED_KEY);
 		if (!raw) return [];
-		const parsed = JSON.parse(raw);
-		return Array.isArray(parsed) ? parsed : [];
+		const parsed: unknown = JSON.parse(raw);
+		return Array.isArray(parsed)
+			? parsed.filter((id): id is string => typeof id === "string")
+			: [];
 	} catch {
 		return [];
 	}
 }
 
 export function dismissBroadcast(id: string): void {
-	if (typeof window === "undefined") return;
+	const store = storage();
+	if (!store) return;
 	try {
 		const dismissed = getDismissedBroadcastIds();
 		if (!dismissed.includes(id)) {
 			dismissed.push(id);
-			localStorage.setItem(DISMISSED_KEY, JSON.stringify(dismissed));
+			store.setItem(DISMISSED_KEY, JSON.stringify(dismissed));
 		}
 	} catch {
 		// Storage error
 	}
 }
 
+function matchesPath(target: BroadcastTarget, pathname: string): boolean {
+	if (target === "all") return true;
+	if (target === "home") return pathname === "/" || pathname === "";
+	if (target === "convert") return pathname.startsWith("/convert");
+	if (target === "tools") return pathname.startsWith("/tools");
+	return false;
+}
+
+/**
+ * What the banner shows on `pathname`. Drafts previewing in this browser come
+ * first so an admin can see their draft in place; for every other visitor the
+ * draft list is empty and only published entries apply.
+ */
 export function getActiveBroadcastsForPath(
 	pathname: string,
+	now: number = Date.now(),
 ): BroadcastMessage[] {
-	const dismissed = getDismissedBroadcastIds();
-	const messages = getBroadcasts();
-	return messages.filter((m) => {
-		if (!m.active) return false;
-		if (dismissed.includes(m.id)) return false;
-		if (m.target === "all") return true;
-		if (m.target === "home" && (pathname === "/" || pathname === ""))
-			return true;
-		if (m.target === "convert" && pathname.startsWith("/convert")) return true;
-		if (m.target === "tools" && pathname.startsWith("/tools")) return true;
-		return false;
-	});
+	const dismissed = new Set(getDismissedBroadcastIds());
+	return [...getDraftBroadcasts(), ...PUBLISHED_BROADCASTS].filter(
+		(m) =>
+			m.active &&
+			!dismissed.has(m.id) &&
+			(m.expiresAt === undefined || m.expiresAt > now) &&
+			matchesPath(m.target, pathname),
+	);
 }

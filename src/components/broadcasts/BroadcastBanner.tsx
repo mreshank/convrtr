@@ -7,8 +7,6 @@ import {
 	type BroadcastMessage,
 	dismissBroadcast,
 	getActiveBroadcastsForPath,
-	trackBroadcastClick,
-	trackBroadcastImpression,
 } from "@/lib/broadcasts";
 
 export function BroadcastBanner() {
@@ -18,12 +16,7 @@ export function BroadcastBanner() {
 	);
 
 	useEffect(() => {
-		const list = getActiveBroadcastsForPath(pathname);
-		setActiveBroadcasts(list);
-
-		for (const item of list) {
-			trackBroadcastImpression(item.id);
-		}
+		setActiveBroadcasts(getActiveBroadcastsForPath(pathname));
 	}, [pathname]);
 
 	// Render the topmost active banner
@@ -34,10 +27,6 @@ export function BroadcastBanner() {
 	const handleDismiss = () => {
 		dismissBroadcast(activeBanner.id);
 		setActiveBroadcasts((prev) => prev.filter((b) => b.id !== activeBanner.id));
-	};
-
-	const handleClick = () => {
-		trackBroadcastClick(activeBanner.id);
 	};
 
 	const isAccent = activeBanner.level === "accent";
@@ -75,7 +64,7 @@ export function BroadcastBanner() {
 			<div
 				style={{
 					display: "flex",
-					justifyContent:"center",
+					justifyContent: "center",
 					alignItems: "center",
 					gap: "var(--space-base)",
 					rowGap: "calc(var(--space-base) / 2)",
@@ -84,6 +73,26 @@ export function BroadcastBanner() {
 					minWidth: 0,
 				}}
 			>
+				{activeBanner.draft && (
+					<span
+						className="mono"
+						title="Only this browser sees this draft. Publish it from the admin dashboard."
+						style={{
+							fontSize: "var(--mono-size)",
+							color: "var(--ground)",
+							backgroundColor: "var(--ink)",
+							padding:
+								"calc(var(--space-base) / 4) calc(var(--space-base) / 2)",
+							borderRadius: "var(--radius-control)",
+							letterSpacing: "0.06em",
+							textTransform: "uppercase",
+							whiteSpace: "nowrap",
+							flexShrink: 0,
+						}}
+					>
+						DRAFT PREVIEW {"//"} THIS BROWSER ONLY
+					</span>
+				)}
 				<span
 					className="mono"
 					style={{
@@ -114,7 +123,6 @@ export function BroadcastBanner() {
 				{activeBanner.cta && (
 					<Link
 						href={activeBanner.cta.href}
-						onClick={handleClick}
 						style={{
 							color: "var(--ink)",
 							fontFamily: "var(--font-mono)",

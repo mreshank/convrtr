@@ -47,7 +47,7 @@ function AuthenticatedRetentionCallout() {
 					<span style={{ fontSize: "var(--label-size)", color: "var(--ink)" }}>
 						Signed in as{" "}
 						{user.primaryEmailAddress?.emailAddress ?? user.fullName ?? "User"}.
-						Extended 90-day conversion audit history active.
+						90-day conversion history active on this device.
 					</span>
 				</div>
 				<span
@@ -85,8 +85,8 @@ function AuthenticatedRetentionCallout() {
 				<span
 					style={{ fontSize: "var(--label-size)", color: "var(--ink-muted)" }}
 				>
-					Conversions are stored locally in your browser (30-day retention).
-					Sign in to unlock 90-day retention and multi-device sync.
+					Conversions are stored only in this browser, for 30 days. Sign in to
+					keep 90 days of history on this device.
 				</span>
 			</div>
 			<Link
@@ -139,8 +139,8 @@ function AccountRetentionCallout() {
 					<span
 						style={{ fontSize: "var(--label-size)", color: "var(--ink-muted)" }}
 					>
-						Conversions are stored locally in your browser (30-day retention).
-						Sign in to unlock 90-day retention and multi-device sync.
+						Conversions are stored only in this browser, for 30 days. Sign in to
+						keep 90 days of history on this device.
 					</span>
 				</div>
 				<Link

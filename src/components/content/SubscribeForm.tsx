@@ -4,6 +4,8 @@ import { useState } from "react";
 import { CardHeader } from "@/design/families/CardHeader";
 import { StatusNotice } from "@/design/families/StatusNotice";
 import {
+	INVALID_EMAIL_MESSAGE,
+	isValidSubscriberEmail,
 	type Subscriber,
 	type SubscriptionChannel,
 	subscribeUser,
@@ -37,7 +39,7 @@ type Props = {
  * The canonical subscribe block: header, channel chips, email row, status
  * feedback. It exists so the release-radar panel owns exactly one copy of
  * this state machine (email, channels with keep-one minimum,
- * submit-then-sync, dismissible status) -- a second subscribe form on the
+ * server-confirmed submit, dismissible status) -- a second subscribe form on the
  * same page would ask for the same email twice. Hosts keep only what is
  * actually theirs: defaults, source, chip labels, and surrounding content.
  */
@@ -71,31 +73,42 @@ export function SubscribeForm({
 		}
 	};
 
-	const handleSubmit = (e: React.FormEvent) => {
+	const handleSubmit = async (e: React.FormEvent) => {
 		e.preventDefault();
-		if (!email.trim()) return;
-		setIsSubmitting(true);
-		const result = subscribeUser(email, channels, source);
 		const submittedEmail = email.trim();
-
-		if (result.success) {
-			setStatus({ text: result.message, type: "success" });
+		if (!submittedEmail || isSubmitting) return;
+		if (!isValidSubscriberEmail(submittedEmail)) {
+			setStatus({ text: INVALID_EMAIL_MESSAGE, type: "error" });
+			return;
+		}
+		setIsSubmitting(true);
+		setStatus(null);
+		// The server is the record of truth. Success is shown only once it has
+		// stored the address and sent the welcome email; an earlier version
+		// announced success first and silently kept it when the server failed.
+		const confirmed = await syncSubscriptionRemote(
+			submittedEmail,
+			channels,
+			source,
+		);
+		if (confirmed) {
+			// Remember locally that this device subscribed (UI convenience only).
+			subscribeUser(submittedEmail, channels, source);
+			setStatus({
+				text: "Subscribed. Check your inbox for a confirmation email.",
+				type: "success",
+			});
 			setEmail("");
 			onSubscribed?.();
-			// Fire-and-forget welcome email + Audience sync; local state stays
-			// authoritative.
-			void syncSubscriptionRemote(submittedEmail, channels, source).then(
-				(emailed) => {
-					if (emailed) {
-						setStatus({
-							text: "Subscribed. Check your inbox for a confirmation email.",
-							type: "success",
-						});
-					}
-				},
-			);
 		} else {
-			setStatus({ text: result.message, type: "error" });
+			const offline =
+				typeof navigator !== "undefined" && navigator.onLine === false;
+			setStatus({
+				text: offline
+					? "You are offline. Your email was not saved. Try again once you are connected."
+					: "Subscription failed and your email was not saved. Try again in a minute.",
+				type: "error",
+			});
 		}
 		setIsSubmitting(false);
 	};

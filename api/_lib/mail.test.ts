@@ -1,11 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+	applyExtensionCors,
 	checkRateLimit,
 	escapeHtml,
 	isValidEmail,
 	mailLayout,
 	truncate,
+	unsubscribeToken,
 	verifyAdminSecret,
+	verifyUnsubscribeToken,
 } from "./mail";
 
 describe("mail lib", () => {
@@ -56,5 +59,39 @@ describe("mail lib", () => {
 		).toBe(false);
 		expect(verifyAdminSecret({ headers: {} })).toBe(false);
 		vi.unstubAllEnvs();
+	});
+
+	it("signs unsubscribe links per address", () => {
+		vi.stubEnv("RESEND_API_KEY", "key-1");
+		const token = unsubscribeToken("A@Example.com ");
+		expect(verifyUnsubscribeToken("a@example.com", token)).toBe(true);
+		expect(verifyUnsubscribeToken("b@example.com", token)).toBe(false);
+		expect(verifyUnsubscribeToken("a@example.com", "")).toBe(false);
+		expect(verifyUnsubscribeToken("a@example.com", undefined)).toBe(false);
+		vi.stubEnv("UNSUBSCRIBE_SECRET", "rotated");
+		expect(verifyUnsubscribeToken("a@example.com", token)).toBe(false);
+		vi.unstubAllEnvs();
+	});
+
+	it("allows CORS only for chrome extension origins", () => {
+		const headers: Record<string, string> = {};
+		const res = {
+			setHeader: (k: string, v: string) => {
+				headers[k] = v;
+			},
+			status: () => ({ end: () => undefined }),
+		};
+		applyExtensionCors(
+			{ method: "POST", headers: { origin: "https://evil.example" } },
+			res,
+		);
+		expect(headers["Access-Control-Allow-Origin"]).toBeUndefined();
+		const origin = `chrome-extension://${"p".repeat(32)}`;
+		const handled = applyExtensionCors(
+			{ method: "OPTIONS", headers: { origin } },
+			res,
+		);
+		expect(handled).toBe(true);
+		expect(headers["Access-Control-Allow-Origin"]).toBe(origin);
 	});
 });

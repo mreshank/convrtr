@@ -15,7 +15,16 @@ const EDITORIAL_PAGE = join("src", "design", "templates", "EditorialPage.tsx");
  * band that was never meant to have it, rather than a broad pattern quietly
  * admitting whichever file happens to match.
  */
-const FULL_BLEED_EXEMPT = new Set(["FormatStrip.tsx"]);
+const FULL_BLEED_EXEMPT = new Set(["FormatStrip.tsx", "HeroBand.tsx"]);
+
+/**
+ * Why HeroBand is exempt alongside FormatStrip: Section 1 is a full-viewport
+ * canvas, not an inset band. Its aurora background must reach the glass edge
+ * to edge, so the band cancels the shell's gutter with the same equal
+ * negative margin rather than wearing it. The content section inside keeps
+ * its own `var(--max-width)` cap, so only the background goes full-bleed --
+ * exactly the split FormatStrip exists for, one band up.
+ */
 
 /**
  * Every `style={{ ... }}` object literal in a component's source, as a raw
@@ -183,7 +192,7 @@ describe("band gutter: one owner, not four patches", () => {
 		expect(offenders).toEqual([]);
 	});
 
-	it("still sees the exemption it names -- FormatStrip actually cancels the gutter", () => {
+	it("still sees every exemption it names -- each exempted file actually cancels the gutter", () => {
 		// Non-vacuity: if the negative margin ever moves off FormatStrip or is
 		// deleted, this fails rather than the exemption above quietly covering
 		// nothing.

@@ -1,6 +1,19 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SubscribeForm } from "@/components/content/SubscribeForm";
+import { getSubscribers } from "@/lib/subscriptions";
+
+function serverAnswers(status: number, body: unknown) {
+	const fetchMock = vi.fn(
+		async () =>
+			new Response(JSON.stringify(body), {
+				status,
+				headers: { "Content-Type": "application/json" },
+			}),
+	);
+	vi.stubGlobal("fetch", fetchMock);
+	return fetchMock;
+}
 
 const CHIPS = [
 	{ value: "ecosystem" as const, label: "Product Releases" },
@@ -9,6 +22,10 @@ const CHIPS = [
 
 beforeEach(() => {
 	window.localStorage.clear();
+});
+
+afterEach(() => {
+	vi.unstubAllGlobals();
 });
 
 describe("SubscribeForm", () => {
@@ -33,7 +50,8 @@ describe("SubscribeForm", () => {
 		expect(screen.getByRole("button", { name: "Subscribe ➔" })).toBeDefined();
 	});
 
-	it("subscribes and confirms on valid email", () => {
+	it("confirms only after the server accepts the subscription", async () => {
+		const fetchMock = serverAnswers(200, { ok: true });
 		render(
 			<SubscribeForm
 				defaultChannels={["ecosystem"]}
@@ -47,9 +65,33 @@ describe("SubscribeForm", () => {
 			target: { value: "researcher@lab.org" },
 		});
 		fireEvent.click(screen.getByRole("button", { name: "Subscribe ➔" }));
-		expect(screen.getByRole("status").textContent).toContain(
-			"release updates, events, and ecosystem news",
+		const status = await screen.findByRole("status");
+		expect(status.textContent).toContain("Check your inbox");
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(getSubscribers().map((s) => s.email)).toEqual([
+			"researcher@lab.org",
+		]);
+	});
+
+	it("reports failure and saves nothing when the server refuses", async () => {
+		serverAnswers(502, { error: "Subscribe failed" });
+		render(
+			<SubscribeForm
+				defaultChannels={["ecosystem"]}
+				source="radar"
+				chips={CHIPS}
+				emailPlaceholder="you@lab.org"
+				submitLabel="Subscribe ➔"
+			/>,
 		);
+		fireEvent.change(screen.getByPlaceholderText("you@lab.org"), {
+			target: { value: "researcher@lab.org" },
+		});
+		fireEvent.click(screen.getByRole("button", { name: "Subscribe ➔" }));
+		const status = await screen.findByRole("status");
+		expect(status.textContent).toContain("not saved");
+		expect(status.textContent).not.toContain("Subscribed");
+		expect(getSubscribers()).toEqual([]);
 	});
 
 	it("rejects an invalid email with an error status", () => {
@@ -88,7 +130,8 @@ describe("SubscribeForm", () => {
 		expect(chip.getAttribute("aria-pressed")).toBe("true");
 	});
 
-	it("dismisses the status notice", () => {
+	it("dismisses the status notice", async () => {
+		serverAnswers(200, { ok: true });
 		render(
 			<SubscribeForm
 				defaultChannels={["ecosystem"]}
@@ -102,7 +145,7 @@ describe("SubscribeForm", () => {
 			target: { value: "researcher@lab.org" },
 		});
 		fireEvent.click(screen.getByRole("button", { name: "Subscribe ➔" }));
-		fireEvent.click(screen.getByRole("button", { name: "[close]" }));
+		fireEvent.click(await screen.findByRole("button", { name: "[close]" }));
 		expect(screen.queryByRole("status")).toBeNull();
 	});
 });

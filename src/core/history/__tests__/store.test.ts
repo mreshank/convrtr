@@ -6,11 +6,14 @@ import {
 	exportHistoryAsCsv,
 	exportHistoryAsJson,
 	getHistory,
+	getRetentionTier,
+	setRetentionTier,
 } from "../store";
 
 describe("conversion history store", () => {
 	beforeEach(() => {
 		clearHistory();
+		setRetentionTier("default");
 	});
 
 	it("adds and retrieves history records", () => {
@@ -163,5 +166,42 @@ describe("conversion history store", () => {
 		expect(getHistory().length).toBe(1);
 		clearHistory();
 		expect(getHistory().length).toBe(0);
+	});
+
+	describe("retention tier", () => {
+		const DAY = 24 * 60 * 60 * 1000;
+		const base = {
+			toolId: "image/png-to-webp",
+			category: "image",
+			inputName: "a.png",
+			inputSize: 1,
+			outputName: "a.webp",
+			outputSize: 1,
+			durationMs: 1,
+			status: "success" as const,
+		};
+
+		it("keeps 31-90 day records through new conversions once signed in", () => {
+			setRetentionTier("extended");
+			expect(getRetentionTier()).toBe("extended");
+			addHistoryRecord({
+				...base,
+				id: "old",
+				timestamp: Date.now() - 60 * DAY,
+			});
+			// A converter adds a record without passing any retention window.
+			addHistoryRecord({ ...base, id: "new" });
+			expect(getHistory().map((r) => r.id)).toEqual(["new", "old"]);
+		});
+
+		it("prunes at 30 days on the default tier", () => {
+			addHistoryRecord({
+				...base,
+				id: "old",
+				timestamp: Date.now() - 60 * DAY,
+			});
+			addHistoryRecord({ ...base, id: "new" });
+			expect(getHistory().map((r) => r.id)).toEqual(["new"]);
+		});
 	});
 });

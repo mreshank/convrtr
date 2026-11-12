@@ -18,6 +18,7 @@
 
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import {
+	applyExtensionCors,
 	checkRateLimit,
 	escapeHtml,
 	getClientIp,
@@ -27,7 +28,7 @@ import {
 	isValidEmail,
 	mailLayout,
 	truncate,
-} from "./_lib/mail";
+} from "./_lib/mail.js";
 
 type SendType = "contact" | "feedback" | "support_ticket";
 
@@ -60,6 +61,9 @@ function subjectFor(body: Required<Pick<SendBody, "type">> & SendBody): string {
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
+	// The extension posts automatic failure tickets and feedback from its own
+	// chrome-extension:// origin.
+	if (applyExtensionCors(req, res)) return;
 	if (req.method !== "POST") {
 		res.setHeader("Allow", "POST");
 		return res.status(405).json({ error: "Method not allowed" });
@@ -145,7 +149,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
 	try {
 		const resend = getResend();
-		await resend.emails.send({
+		// Resend's SDK never throws on API failures (unverified sender domain,
+		// revoked key, quota): it resolves `{ data: null, error }`. Ignoring
+		// that result reported every rejected message as delivered, so the
+		// client never fell back and the user's text was lost.
+		const { error: maintainerError } = await resend.emails.send({
 			from,
 			to,
 			subject,
@@ -165,9 +173,21 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 			replyTo: senderEmail || undefined,
 		});
 
+		if (maintainerError) {
+			console.error("[/api/send] resend rejected maintainer email", {
+				name: maintainerError.name,
+				statusCode: maintainerError.statusCode,
+				message: maintainerError.message,
+			});
+			return res.status(502).json({ error: "Mail dispatch failed" });
+		}
+
 		// Auto-reply so the sender knows a human (not a queue) received it.
+		// The maintainer copy already landed, so a failed receipt is logged
+		// rather than surfaced: reporting failure here would make the client
+		// resubmit a message that was in fact delivered.
 		if (senderEmail) {
-			await resend.emails.send({
+			const { error: receiptError } = await resend.emails.send({
 				from,
 				to: senderEmail,
 				subject: `Received — ${subject}`,
@@ -180,6 +200,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 				}),
 				text: `Thanks — your ${type} on ${topic} reached the maintainer inbox.\n\n${truncate(message, 2000)}`,
 			});
+			if (receiptError) {
+				console.error("[/api/send] resend rejected receipt email", {
+					name: receiptError.name,
+					statusCode: receiptError.statusCode,
+					message: receiptError.message,
+				});
+			}
 		}
 
 		return res.status(200).json({ ok: true, via: "resend" });

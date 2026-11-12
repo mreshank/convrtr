@@ -1,45 +1,100 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { flushPendingSubmissions, getPendingQueue } from "@/lib/form-dispatch";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+	flushPendingSubmissions,
+	getVisiblePendingCount,
+	PENDING_QUEUE_EVENT,
+} from "@/lib/form-dispatch";
 import { useNetworkStatus } from "@/lib/useNetworkStatus";
+
+const QUEUE_STORAGE_KEY = "convrtr_pending_submissions";
+
+function describeFlush(flushedCount: number, failedCount: number): string {
+	if (failedCount === 0) {
+		return `DELIVERED ${flushedCount} ITEM(S) TO MAINTAINER`;
+	}
+	if (flushedCount === 0) {
+		return `DELIVERY FAILED // ${failedCount} ITEM(S) STILL SAVED, RETRYING LATER`;
+	}
+	return `DELIVERED ${flushedCount} // ${failedCount} STILL SAVED, RETRYING LATER`;
+}
 
 export function NetworkStatusBanner() {
 	const { isOnline, hasChecked } = useNetworkStatus();
 	const [pendingCount, setPendingCount] = useState<number>(0);
 	const [isFlushing, setIsFlushing] = useState<boolean>(false);
 	const [flushMessage, setFlushMessage] = useState<string | null>(null);
+	const messageTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-	// Check local queue on load and on connectivity change
-	useEffect(() => {
-		if (typeof window === "undefined") return;
-		const updateCount = () => {
-			setPendingCount(getPendingQueue().length);
-		};
-		updateCount();
-
-		window.addEventListener("online", updateCount);
-		window.addEventListener("offline", updateCount);
-
-		return () => {
-			window.removeEventListener("online", updateCount);
-			window.removeEventListener("offline", updateCount);
-		};
+	const showMessage = useCallback((text: string) => {
+		setFlushMessage(text);
+		if (messageTimer.current) clearTimeout(messageTimer.current);
+		messageTimer.current = setTimeout(() => setFlushMessage(null), 5000);
 	}, []);
 
-	const handleFlush = async () => {
-		setIsFlushing(true);
-		try {
-			const { flushedCount } = await flushPendingSubmissions();
-			setPendingCount(getPendingQueue().length);
-			setFlushMessage(`DISPATCHED ${flushedCount} ITEM(S) TO MAINTAINER`);
-			setTimeout(() => setFlushMessage(null), 3500);
-		} catch {
-			setFlushMessage("DISPATCH RETRY FAILED");
-			setTimeout(() => setFlushMessage(null), 3500);
-		} finally {
-			setIsFlushing(false);
-		}
+	/**
+	 * Retries everything queued, including silent automatic tickets the
+	 * visitor never sees. `announce` controls whether the result is shown:
+	 * background retries only speak up when a visible item was involved.
+	 */
+	const flush = useCallback(
+		async (announce: boolean) => {
+			const visibleBefore = getVisiblePendingCount();
+			setIsFlushing(true);
+			try {
+				const { flushedCount, failedCount } = await flushPendingSubmissions();
+				const visibleAfter = getVisiblePendingCount();
+				setPendingCount(visibleAfter);
+				if (visibleBefore > 0) {
+					showMessage(
+						describeFlush(
+							Math.max(0, visibleBefore - visibleAfter),
+							visibleAfter,
+						),
+					);
+				} else if (announce) {
+					showMessage(describeFlush(flushedCount, failedCount));
+				}
+			} catch {
+				if (announce) showMessage("DELIVERY RETRY FAILED // ITEMS STILL SAVED");
+			} finally {
+				setIsFlushing(false);
+			}
+		},
+		[showMessage],
+	);
+
+	// Keep the count live and retry automatically: on load, on reconnect,
+	// and whenever this tab or another one changes the queue.
+	useEffect(() => {
+		if (typeof window === "undefined") return;
+		const updateCount = () => setPendingCount(getVisiblePendingCount());
+		const onOnline = () => {
+			updateCount();
+			void flush(false);
+		};
+		const onStorage = (e: StorageEvent) => {
+			if (e.key === null || e.key === QUEUE_STORAGE_KEY) updateCount();
+		};
+		updateCount();
+		if (navigator.onLine) void flush(false);
+
+		window.addEventListener("online", onOnline);
+		window.addEventListener("offline", updateCount);
+		window.addEventListener(PENDING_QUEUE_EVENT, updateCount);
+		window.addEventListener("storage", onStorage);
+		return () => {
+			window.removeEventListener("online", onOnline);
+			window.removeEventListener("offline", updateCount);
+			window.removeEventListener(PENDING_QUEUE_EVENT, updateCount);
+			window.removeEventListener("storage", onStorage);
+			if (messageTimer.current) clearTimeout(messageTimer.current);
+		};
+	}, [flush]);
+
+	const handleFlush = () => {
+		void flush(true);
 	};
 
 	// Only show banner if checked and (offline OR has pending items to sync)
@@ -80,7 +135,7 @@ export function NetworkStatusBanner() {
 						{!isOnline
 							? "// All 200 conversions execute 100% in-browser. Feedback & support queued locally."
 							: flushMessage ||
-								`// ${pendingCount} offline submission(s) awaiting network transmission.`}
+								`// ${pendingCount} saved submission(s) awaiting delivery. Retried automatically.`}
 					</span>
 				</div>
 

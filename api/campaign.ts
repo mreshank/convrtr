@@ -1,30 +1,39 @@
 /**
  * POST /api/campaign — admin-only broadcast email.
  *
- * Protected by ADMIN_API_SECRET (Bearer token, fail-closed). The subscriber
- * list lives in the admin's browser (localStorage-first), so the client
- * supplies the explicit recipient list; the server validates, caps, and
- * batch-sends via Resend. No file bytes are ever accepted here.
+ * Protected by ADMIN_API_SECRET (Bearer token, fail-closed). Recipients are
+ * computed here from the Resend Audience (every contact not unsubscribed).
+ * The client cannot name recipients: an earlier version took the list from
+ * the admin's browser storage, which held placeholder strangers and never
+ * held real subscribers. No file bytes are ever accepted here.
  *
- * Body: { subject: string, bodyMarkdown: string, recipients: string[] }
+ * Body: { subject: string, bodyMarkdown: string, dryRun?: boolean }
+ * - dryRun  -> 200 { ok, recipients }
+ * - success -> 200 { ok, sent }
+ * - partial -> 502 { error, sent, total, failedAtChunk } (do not blindly
+ *   resend: chunks before `failedAtChunk` were delivered)
  */
 
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import {
 	checkRateLimit,
 	escapeHtml,
+	getAudienceId,
 	getClientIp,
 	getMailFrom,
 	getResend,
-	isValidEmail,
+	listAudienceContacts,
+	listUnsubscribeHeaders,
 	mailLayout,
 	truncate,
+	unsubscribeUrl,
 	verifyAdminSecret,
-} from "./_lib/mail";
+} from "./_lib/mail.js";
 
-const MAX_RECIPIENTS = 500;
 const MAX_SUBJECT = 140;
 const MAX_BODY = 20000;
+/** Resend's batch endpoint accepts up to 100 messages per call. */
+const CHUNK = 100;
 
 function renderMarkdownLite(md: string): string {
 	// Tiny safe renderer: paragraphs + line breaks only. Campaign bodies are
@@ -54,56 +63,98 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
 	const subject = truncate(String(req.body?.subject ?? "").trim(), MAX_SUBJECT);
 	const bodyMarkdown = String(req.body?.bodyMarkdown ?? req.body?.body ?? "");
-	const rawRecipients: unknown[] = Array.isArray(req.body?.recipients)
-		? (req.body.recipients as unknown[])
-		: [];
+	const dryRun = req.body?.dryRun === true;
 
-	if (subject.length < 4) {
-		return res.status(400).json({ error: "Subject too short" });
-	}
-	if (bodyMarkdown.trim().length < 4 || bodyMarkdown.length > MAX_BODY) {
-		return res.status(400).json({ error: "Body must be 4-20000 characters" });
+	if (!dryRun) {
+		if (subject.length < 4) {
+			return res.status(400).json({ error: "Subject too short" });
+		}
+		if (bodyMarkdown.trim().length < 4 || bodyMarkdown.length > MAX_BODY) {
+			return res.status(400).json({ error: "Body must be 4-20000 characters" });
+		}
 	}
 
-	const recipients: string[] = [
+	const audienceId = getAudienceId();
+	if (!audienceId) {
+		return res.status(503).json({
+			error:
+				"RESEND_AUDIENCE_ID is not configured; there is no subscriber list to send to",
+			audienceConfigured: false,
+		});
+	}
+
+	const resend = getResend();
+	const listed = await listAudienceContacts(resend, audienceId);
+	if (listed.error) {
+		console.error("[/api/campaign] audience list rejected", listed.error);
+		return res.status(502).json({ error: "Could not load subscribers" });
+	}
+	const recipients = [
 		...new Set(
-			rawRecipients
-				.map((r) => String(r).trim().toLowerCase())
-				.filter((e) => isValidEmail(e)),
+			listed.contacts
+				.filter((c) => !c.unsubscribed)
+				.map((c) => c.email.trim().toLowerCase()),
 		),
-	].slice(0, MAX_RECIPIENTS);
+	];
 
+	if (dryRun) {
+		return res.status(200).json({ ok: true, recipients: recipients.length });
+	}
 	if (recipients.length === 0) {
-		return res.status(400).json({ error: "No valid recipients" });
+		return res.status(400).json({ error: "No active subscribers" });
 	}
 
 	const from = getMailFrom();
-	const html = mailLayout({
-		eyebrow: "CONVRTR // RELEASE DISPATCH",
-		title: subject,
-		bodyHtml: renderMarkdownLite(truncate(bodyMarkdown, MAX_BODY)),
-		footerNote:
-			"You received this because you subscribed on convrtr.mreshank.com. Reply to unsubscribe.",
-	});
-	const text = `${subject}\n\n${truncate(bodyMarkdown, MAX_BODY)}`;
+	const bodyHtml = renderMarkdownLite(truncate(bodyMarkdown, MAX_BODY));
+	const bodyText = truncate(bodyMarkdown, MAX_BODY);
 
-	try {
-		const resend = getResend();
-		// Resend batch API accepts up to 100 messages per call.
-		const chunks: string[][] = [];
-		for (let i = 0; i < recipients.length; i += 100) {
-			chunks.push(recipients.slice(i, i + 100));
-		}
-		let sent = 0;
-		for (const chunk of chunks) {
-			const batch = chunk.map((to) => ({ from, to, subject, html, text }));
-			const result = await resend.batch.send(batch);
-			if (result.error) throw result.error;
-			sent += chunk.length;
-		}
-		return res.status(200).json({ ok: true, sent });
-	} catch (err) {
-		console.error("[/api/campaign] resend error", err);
-		return res.status(502).json({ error: "Campaign dispatch failed" });
+	const chunks: string[][] = [];
+	for (let i = 0; i < recipients.length; i += CHUNK) {
+		chunks.push(recipients.slice(i, i + CHUNK));
 	}
+
+	let sent = 0;
+	for (const [index, chunk] of chunks.entries()) {
+		const batch = chunk.map((to) => {
+			const unsubscribe = unsubscribeUrl(to);
+			return {
+				from,
+				to,
+				subject,
+				headers: listUnsubscribeHeaders(to),
+				html: mailLayout({
+					eyebrow: "CONVRTR // RELEASE DISPATCH",
+					title: subject,
+					bodyHtml: `${bodyHtml}<p style="font-size:11px;">Unsubscribe: <a href="${escapeHtml(unsubscribe)}">${escapeHtml(unsubscribe)}</a></p>`,
+					footerNote:
+						"You received this because you subscribed on convrtr.mreshank.com. Use the unsubscribe link above to stop these emails.",
+				}),
+				text: `${subject}\n\n${bodyText}\n\nUnsubscribe: ${unsubscribe}`,
+			};
+		});
+		let failure: unknown = null;
+		try {
+			const result = await resend.batch.send(batch);
+			if (result.error) failure = result.error;
+		} catch (err) {
+			failure = err;
+		}
+		if (failure) {
+			console.error("[/api/campaign] batch rejected", {
+				chunk: index,
+				sent,
+				total: recipients.length,
+				failure,
+			});
+			return res.status(502).json({
+				error: `Campaign stopped at chunk ${index + 1} of ${chunks.length}`,
+				sent,
+				total: recipients.length,
+				failedAtChunk: index,
+			});
+		}
+		sent += chunk.length;
+	}
+
+	return res.status(200).json({ ok: true, sent });
 }

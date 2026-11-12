@@ -16,6 +16,8 @@ export default defineConfig({
 		// fail, which looks alarming and is entirely an artefact. `.gitignore`
 		// does not help here; Vitest globs the filesystem directly.
 		exclude: [...configDefaults.exclude, "e2e/**", ".worktrees/**"],
+		// Blocks real network access from unit tests; see the file header.
+		setupFiles: ["./test/setup/network-guard.ts"],
 	},
 	resolve: {
 		alias: {

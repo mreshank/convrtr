@@ -37,7 +37,7 @@ export default function AuthPage() {
 				wide
 				eyebrow="AUTHENTICATION // OPTIONAL WORKSPACE SESSION"
 				title="Sign In or Create Account"
-				lede="Sign in with Google or Email to synchronize your conversion audit history across devices, save custom quality presets, and run high-volume batches. Zero files are ever uploaded."
+				lede="Sign in with Google or Email to keep 90 days of conversion history on this device instead of 30. History never leaves your browser, and zero files are ever uploaded."
 			>
 				<AuthClient />
 			</ConverterPage>
