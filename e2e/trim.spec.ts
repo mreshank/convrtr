@@ -88,7 +88,7 @@ test("trimming copies the packets, and says where the cut really landed", async 
 
 	await page.goto("/video/trim-mp4");
 	await expect(
-		page.getByRole("heading", { name: "Trim an MP4" }),
+		page.getByRole("heading", { level: 1, name: "Trim an MP4" }),
 	).toBeVisible();
 
 	await page.setInputFiles("input[type=file]", fixture);

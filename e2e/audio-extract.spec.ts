@@ -55,7 +55,7 @@ test("extracting audio from MP4 copies the AAC stream untouched", async ({
 
 	await page.goto("/audio/mp4-to-m4a");
 	await expect(
-		page.getByRole("heading", { name: "Extract audio from MP4" }),
+		page.getByRole("heading", { level: 1, name: "Extract audio from MP4" }),
 	).toBeVisible();
 
 	await page.setInputFiles("input[type=file]", fixture);

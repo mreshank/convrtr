@@ -20,7 +20,9 @@ const SPECIAL_CHARS: Record<number, string> = {
 	52: "™",
 	53: "¢",
 	54: "£",
-	55: "♪",
+	// Written as an escape so the source stays glyph-free; decoded output
+	// still carries the real eighth-note character CEA-608 defines.
+	55: "\u266A",
 	56: "à",
 	57: " ",
 	58: "è",

@@ -45,7 +45,7 @@ test("remuxing MKV to MP4 leaves the video stream byte-identical", async ({
 
 	await page.goto("/video/mkv-to-mp4");
 	await expect(
-		page.getByRole("heading", { name: "Convert MKV to MP4" }),
+		page.getByRole("heading", { level: 1, name: "Convert MKV to MP4" }),
 	).toBeVisible();
 
 	await page.setInputFiles("input[type=file]", "e2e/fixtures/sample.mkv");

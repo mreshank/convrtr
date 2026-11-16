@@ -105,7 +105,7 @@ describe("support tickets", () => {
 		await vi.advanceTimersByTimeAsync(10);
 		// The first goes out at once; the rest wait for one grouped email.
 		expect(fetchMock).toHaveBeenCalledTimes(1);
-		await vi.advanceTimersByTimeAsync(7000);
+		await vi.advanceTimersByTimeAsync(11_000);
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 		const [first, digest] = sentBodies(fetchMock);
 		expect(first?.message).toContain("batch-0.png");
@@ -177,7 +177,7 @@ describe("support tickets", () => {
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		// Same tool and error a little later: still reported.
 		fileAutoTicket({ ...TELEMETRY, fileName: "other.png" });
-		await vi.advanceTimersByTimeAsync(7000);
+		await vi.advanceTimersByTimeAsync(11_000);
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 		expect(sentBodies(fetchMock)[1]?.message).toContain("other.png");
 		expect(getTickets().every((t) => t.email === "sent")).toBe(true);

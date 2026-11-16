@@ -1,6 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import {
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { beforeAll, describe, expect, it } from "vitest";
 import {
 	canConvert,
 	convert,
@@ -11,6 +19,7 @@ import {
 
 const rootDir = resolve(__dirname, "../../..");
 const binPath = resolve(__dirname, "../bin/convrtr.js");
+const builtCli = resolve(__dirname, "../dist/cli.js");
 
 describe("convrtr NPM Package API", () => {
 	it("exposes tools catalog with 270+ tools", () => {
@@ -77,6 +86,47 @@ describe("convrtr NPM Package API", () => {
 });
 
 describe("convrtr CLI Executable", () => {
+	// bin/convrtr.js loads the compiled dist/cli.js, which is gitignored. A
+	// fresh checkout (CI included) has none, and a leftover one may predate
+	// the source under test, so build it here (a few seconds).
+	beforeAll(() => {
+		execFileSync("node", [resolve(rootDir, "scripts/build-package.mjs")], {
+			cwd: rootDir,
+			stdio: "pipe",
+		});
+		expect(existsSync(builtCli)).toBe(true);
+	}, 180_000);
+
+	it("never overwrites the input file", () => {
+		const dir = mkdtempSync(join(tmpdir(), "convrtr-cli-"));
+		try {
+			const original = `<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!-- keep --><rect width="10" height="10"/></svg>`;
+			writeFileSync(join(dir, "logo.svg"), original);
+
+			const stdout = execFileSync(
+				"node",
+				[binPath, "logo.svg", "--to", "svg"],
+				{ cwd: dir, encoding: "utf-8" },
+			);
+			expect(stdout).toContain("CONVERSION COMPLETE");
+			expect(readFileSync(join(dir, "logo.svg"), "utf-8")).toBe(original);
+			expect(readFileSync(join(dir, "logo-converted.svg"), "utf-8")).toContain(
+				"<svg",
+			);
+
+			expect(() =>
+				execFileSync(
+					"node",
+					[binPath, "logo.svg", "--to", "svg", "-o", "logo.svg"],
+					{ cwd: dir, encoding: "utf-8", stdio: "pipe" },
+				),
+			).toThrow(/Output path is the input file/);
+			expect(readFileSync(join(dir, "logo.svg"), "utf-8")).toBe(original);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("executes --help cleanly", () => {
 		const stdout = execFileSync("node", [binPath, "--help"], {
 			cwd: rootDir,

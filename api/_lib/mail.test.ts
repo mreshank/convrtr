@@ -45,6 +45,13 @@ describe("mail lib", () => {
 		expect(checkRateLimit(key, 2, 60_000)).toBe(false);
 	});
 
+	it("keeps counting once the limiter's key map is full", () => {
+		for (let i = 0; i < 5001; i++) checkRateLimit(`fill-${i}`, 5, 60_000);
+		const key = `after-full-${Math.random()}`;
+		expect(checkRateLimit(key, 1, 60_000)).toBe(true);
+		expect(checkRateLimit(key, 1, 60_000)).toBe(false);
+	});
+
 	it("verifies admin secret fail-closed", () => {
 		vi.stubEnv("ADMIN_API_SECRET", "");
 		expect(verifyAdminSecret({ headers: { authorization: "Bearer x" } })).toBe(
@@ -58,6 +65,16 @@ describe("mail lib", () => {
 			verifyAdminSecret({ headers: { authorization: "Bearer wrong" } }),
 		).toBe(false);
 		expect(verifyAdminSecret({ headers: {} })).toBe(false);
+		// Prefixes and longer guesses fail like any other wrong value.
+		expect(
+			verifyAdminSecret({ headers: { authorization: "Bearer s3cre" } }),
+		).toBe(false);
+		expect(
+			verifyAdminSecret({ headers: { authorization: "Bearer s3cretX" } }),
+		).toBe(false);
+		expect(verifyAdminSecret({ headers: { authorization: "Bearer " } })).toBe(
+			false,
+		);
 		vi.unstubAllEnvs();
 	});
 

@@ -91,7 +91,10 @@ test("draws the shape of the audio, not just an image of the right size", async 
 
 	await page.goto("/audio/wav-waveform");
 	await expect(
-		page.getByRole("heading", { name: "Draw a waveform from a WAV file" }),
+		page.getByRole("heading", {
+			level: 1,
+			name: "Draw a waveform from a WAV file",
+		}),
 	).toBeVisible();
 
 	await page.setInputFiles("input[type=file]", source);

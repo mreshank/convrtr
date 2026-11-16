@@ -11,61 +11,86 @@ interface BeforeInstallPromptEvent extends Event {
 	prompt(): Promise<void>;
 }
 
+export const PWA_DISMISSED_KEY = "convrtr_pwa_dismissed";
+
+function readDismissed(): boolean {
+	try {
+		return window.localStorage.getItem(PWA_DISMISSED_KEY) === "true";
+	} catch {
+		// Storage blocked (private mode, site data disabled): show the banner.
+		return false;
+	}
+}
+
+function isInstalledApp(): boolean {
+	try {
+		if (window.matchMedia?.("(display-mode: standalone)").matches) return true;
+	} catch {
+		// matchMedia missing or refusing the query: fall through.
+	}
+	return (
+		"standalone" in window.navigator &&
+		(window.navigator as unknown as { standalone?: boolean }).standalone ===
+			true
+	);
+}
+
 export function PwaInstallBanner() {
 	const [deferredPrompt, setDeferredPrompt] =
 		useState<BeforeInstallPromptEvent | null>(null);
 	const [dismissed, setDismissed] = useState(false);
-	const [isStandalone, setIsStandalone] = useState(false);
+	const [installed, setInstalled] = useState(false);
 
 	useEffect(() => {
-		if (typeof window === "undefined") return;
-
-		// Check if already in standalone / installed mode
-		const standalone =
-			window.matchMedia("(display-mode: standalone)").matches ||
-			("standalone" in window.navigator &&
-				(window.navigator as unknown as { standalone: boolean }).standalone);
-		if (standalone) {
-			setIsStandalone(true);
+		if (isInstalledApp()) {
+			setInstalled(true);
 			return;
 		}
-
-		const dismissedStorage = localStorage.getItem("convrtr_pwa_dismissed");
-		if (dismissedStorage === "true") {
-			setDismissed(true);
-		}
+		setDismissed(readDismissed());
 
 		const handleBeforeInstall = (e: Event) => {
 			e.preventDefault();
 			setDeferredPrompt(e as BeforeInstallPromptEvent);
 		};
+		const handleInstalled = () => {
+			setInstalled(true);
+			setDeferredPrompt(null);
+		};
 
 		window.addEventListener("beforeinstallprompt", handleBeforeInstall);
-
+		window.addEventListener("appinstalled", handleInstalled);
 		return () => {
 			window.removeEventListener("beforeinstallprompt", handleBeforeInstall);
+			window.removeEventListener("appinstalled", handleInstalled);
 		};
 	}, []);
 
 	const handleInstall = async () => {
-		if (!deferredPrompt) return;
-		await deferredPrompt.prompt();
-		const choice = await deferredPrompt.userChoice;
-		if (choice.outcome === "accepted") {
-			setDeferredPrompt(null);
+		const promptEvent = deferredPrompt;
+		if (!promptEvent) return;
+		// A deferred prompt can be shown once. Drop it before awaiting so a
+		// second click cannot call prompt() again (InvalidStateError); the
+		// browser fires a fresh beforeinstallprompt if installing is still
+		// possible after a refusal.
+		setDeferredPrompt(null);
+		try {
+			await promptEvent.prompt();
+			await promptEvent.userChoice;
+		} catch {
+			// The browser refused to show the prompt; nothing else to do.
 		}
 	};
 
 	const handleDismiss = () => {
 		setDismissed(true);
 		try {
-			localStorage.setItem("convrtr_pwa_dismissed", "true");
+			window.localStorage.setItem(PWA_DISMISSED_KEY, "true");
 		} catch {
-			// LocalStorage unavailable
+			// Storage unavailable: hidden for this page view only.
 		}
 	};
 
-	if (isStandalone || dismissed || !deferredPrompt) {
+	if (installed || dismissed || !deferredPrompt) {
 		return null;
 	}
 

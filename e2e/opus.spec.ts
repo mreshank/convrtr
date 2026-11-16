@@ -38,7 +38,7 @@ test("encodes real Opus without downloading a codec", async ({ page }) => {
 
 	await page.goto("/audio/wav-to-opus");
 	await expect(
-		page.getByRole("heading", { name: "Convert WAV to Opus" }),
+		page.getByRole("heading", { level: 1, name: "Convert WAV to Opus" }),
 	).toBeVisible();
 
 	await page.setInputFiles("input[type=file]", "e2e/fixtures/sample.wav");

@@ -23,7 +23,7 @@ test("converts several files at once and offers each one for saving", async ({
 
 	await page.goto("/image/png-to-webp");
 	await expect(
-		page.getByRole("heading", { name: "Convert PNG to WebP" }),
+		page.getByRole("heading", { level: 1, name: "Convert PNG to WebP" }),
 	).toBeVisible();
 
 	// Three copies of the same fixture: enough to exercise the pool and the

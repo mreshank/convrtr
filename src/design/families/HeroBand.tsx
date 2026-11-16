@@ -112,7 +112,7 @@ export function HeroBand({ lead, cont, cta, secondary, hooks }: Props) {
 						intensity={0.75}
 						label="hero-halftone"
 					/>
-				{/* Ambient aurora wash behind the hero content: the full-bleed
+					{/* Ambient aurora wash behind the hero content: the full-bleed
 				    background of Section 1, top to bottom. Three dimmed bands
 				    grafted high, middle and low overlap into one continuous
 				    glow filling the viewport instead of striping it; each peak
@@ -120,40 +120,40 @@ export function HeroBand({ lead, cont, cta, secondary, hooks }: Props) {
 				    the call-to-action stays the brightest thing on screen.
 				    Mouse interaction is off: this is atmosphere, not an
 				    instrument. */}
-				<div
-					aria-hidden="true"
-					style={{
-						position: "absolute",
-						inset: 0,
-						opacity: 0.5,
-						pointerEvents: "none",
-					}}
-				>
-					<SoftAurora
-						speed={0.4}
-						scale={1.0}
-						brightness={0.22}
-						bandHeight={0.25}
-						bandSpread={3.2}
-						enableMouseInteraction={false}
-					/>
-					<SoftAurora
-						speed={0.35}
-						scale={1.1}
-						brightness={0.22}
-						bandHeight={0.5}
-						bandSpread={3.2}
-						enableMouseInteraction={false}
-					/>
-					<SoftAurora
-						speed={0.3}
-						scale={1.0}
-						brightness={0.22}
-						bandHeight={0.75}
-						bandSpread={3.2}
-						enableMouseInteraction={false}
-					/>
-				</div>
+					<div
+						aria-hidden="true"
+						style={{
+							position: "absolute",
+							inset: 0,
+							opacity: 0.5,
+							pointerEvents: "none",
+						}}
+					>
+						<SoftAurora
+							speed={0.4}
+							scale={1.0}
+							brightness={0.22}
+							bandHeight={0.25}
+							bandSpread={3.2}
+							enableMouseInteraction={false}
+						/>
+						<SoftAurora
+							speed={0.35}
+							scale={1.1}
+							brightness={0.22}
+							bandHeight={0.5}
+							bandSpread={3.2}
+							enableMouseInteraction={false}
+						/>
+						<SoftAurora
+							speed={0.3}
+							scale={1.0}
+							brightness={0.22}
+							bandHeight={0.75}
+							bandSpread={3.2}
+							enableMouseInteraction={false}
+						/>
+					</div>
 					<section
 						style={{
 							position: "relative",

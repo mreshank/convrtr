@@ -12,10 +12,17 @@
  *   name?: string, email?: string,
  *   subject?: string, message: string,
  *   rating?: number, recentError?: string,
- *   diagnosticReportMarkdown?: string
+ *   diagnosticReportMarkdown?: string,
+ *   submissionId?: string, submittedAt?: string
  * }
+ *
+ * `submissionId` is stable across a client's retries of one message. It
+ * becomes a Resend idempotency key (with `submittedAt` as the email's date so
+ * the payload is identical), so a retry of a message that already landed,
+ * say because the response was lost to a timeout, is not delivered twice.
  */
 
+import { createHash } from "node:crypto";
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import {
 	applyExtensionCors,
@@ -45,6 +52,29 @@ interface SendBody {
 	rating?: number;
 	recentError?: string;
 	diagnosticReportMarkdown?: string;
+	submissionId?: string;
+	submittedAt?: string;
+}
+
+const SUBMISSION_ID = /^[A-Za-z0-9_.:-]{6,80}$/;
+/** Queued messages can wait days for a retry. A time older than this, or in
+ * the future, is not a real submission time and is replaced with now. */
+const MAX_SUBMISSION_AGE_MS = 60 * 24 * 60 * 60 * 1000;
+
+/** The client's submission time, if it is a sane timestamp; else now. */
+function submissionDate(value: unknown): string {
+	if (typeof value === "string") {
+		const ms = Date.parse(value);
+		const now = Date.now();
+		if (
+			Number.isFinite(ms) &&
+			ms <= now + 5 * 60_000 &&
+			ms >= now - MAX_SUBMISSION_AGE_MS
+		) {
+			return new Date(ms).toISOString();
+		}
+	}
+	return new Date().toISOString();
 }
 
 function subjectFor(body: Required<Pick<SendBody, "type">> & SendBody): string {
@@ -108,7 +138,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 	const from = getMailFrom();
 	const to = getMailTo();
 	const subject = subjectFor({ ...body, type, message });
-	const date = new Date().toISOString();
+	const date = submissionDate(body.submittedAt);
+	// Scoped by content as well as id, so two devices that ever generated the
+	// same id can never be mistaken for one message.
+	const idempotency =
+		typeof body.submissionId === "string" &&
+		SUBMISSION_ID.test(body.submissionId)
+			? createHash("sha256")
+					.update(
+						[body.submissionId, type, topic, senderEmail, message].join("\n"),
+					)
+					.digest("hex")
+					.slice(0, 40)
+			: null;
 
 	const rows: Array<[string, string]> = [
 		["Type", type.toUpperCase()],
@@ -153,25 +195,30 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 		// revoked key, quota): it resolves `{ data: null, error }`. Ignoring
 		// that result reported every rejected message as delivered, so the
 		// client never fell back and the user's text was lost.
-		const { error: maintainerError } = await resend.emails.send({
-			from,
-			to,
-			subject,
-			html: maintainerHtml,
-			text: [
-				`convrtr ${type}: ${topic}`,
-				`Date: ${date}`,
-				body.name ? `Sender: ${body.name}` : "",
-				senderEmail ? `Contact: ${senderEmail}` : "",
-				"",
-				message,
-				body.recentError ? `\nRecent error:\n${body.recentError}` : "",
-				diagnostics ? `\nDiagnostics:\n${diagnostics}` : "",
-			]
-				.filter(Boolean)
-				.join("\n"),
-			replyTo: senderEmail || undefined,
-		});
+		const { error: maintainerError } = await resend.emails.send(
+			{
+				from,
+				to,
+				subject,
+				html: maintainerHtml,
+				text: [
+					`convrtr ${type}: ${topic}`,
+					`Date: ${date}`,
+					body.name ? `Sender: ${body.name}` : "",
+					senderEmail ? `Contact: ${senderEmail}` : "",
+					"",
+					message,
+					body.recentError ? `\nRecent error:\n${body.recentError}` : "",
+					diagnostics ? `\nDiagnostics:\n${diagnostics}` : "",
+				]
+					.filter(Boolean)
+					.join("\n"),
+				replyTo: senderEmail || undefined,
+			},
+			idempotency
+				? { idempotencyKey: `convrtr-send-${idempotency}` }
+				: undefined,
+		);
 
 		if (maintainerError) {
 			console.error("[/api/send] resend rejected maintainer email", {
@@ -187,19 +234,24 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 		// rather than surfaced: reporting failure here would make the client
 		// resubmit a message that was in fact delivered.
 		if (senderEmail) {
-			const { error: receiptError } = await resend.emails.send({
-				from,
-				to: senderEmail,
-				subject: `Received — ${subject}`,
-				html: mailLayout({
-					eyebrow: "CONVRTR // RECEIPT CONFIRMED",
-					title: "Message received",
-					bodyHtml: `<p>Thanks — your ${escapeHtml(type.replace("_", " "))} on <strong>${escapeHtml(topic)}</strong> reached the maintainer inbox.</p>
+			const { error: receiptError } = await resend.emails.send(
+				{
+					from,
+					to: senderEmail,
+					subject: `Received — ${subject}`,
+					html: mailLayout({
+						eyebrow: "CONVRTR // RECEIPT CONFIRMED",
+						title: "Message received",
+						bodyHtml: `<p>Thanks — your ${escapeHtml(type.replace("_", " "))} on <strong>${escapeHtml(topic)}</strong> reached the maintainer inbox.</p>
           <pre style="white-space:pre-wrap;background:#f5f5f5;padding:12px;border:1px solid #ddd;">${escapeHtml(truncate(message, 2000))}</pre>
           <p style="font-size:11px;color:#666;">No files were transmitted. Only the text above and optional diagnostics left your browser.</p>`,
-				}),
-				text: `Thanks — your ${type} on ${topic} reached the maintainer inbox.\n\n${truncate(message, 2000)}`,
-			});
+					}),
+					text: `Thanks — your ${type} on ${topic} reached the maintainer inbox.\n\n${truncate(message, 2000)}`,
+				},
+				idempotency
+					? { idempotencyKey: `convrtr-receipt-${idempotency}` }
+					: undefined,
+			);
 			if (receiptError) {
 				console.error("[/api/send] resend rejected receipt email", {
 					name: receiptError.name,

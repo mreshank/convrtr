@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { Contact } from "resend";
 import { Resend } from "resend";
 
@@ -72,13 +72,14 @@ export function checkRateLimit(
 		return false;
 	}
 	fresh.push(now);
-	// Bound memory: drop oldest keys when the map grows.
+	// Bound memory: drop the oldest keys when the map grows. The current
+	// request is recorded either way; skipping it here let traffic past the
+	// limit once the map was full.
 	if (hits.size > 5000) {
 		const oldest = [...hits.keys()].slice(0, 1000);
 		for (const k of oldest) hits.delete(k);
-	} else {
-		hits.set(key, fresh);
 	}
+	hits.set(key, fresh);
 	return true;
 }
 
@@ -110,7 +111,11 @@ export function verifyAdminSecret(req: {
 	const value = Array.isArray(auth) ? auth[0] : auth;
 	if (typeof value !== "string") return false;
 	const token = value.startsWith("Bearer ") ? value.slice(7) : value;
-	return token.length > 0 && token === secret;
+	if (token.length === 0) return false;
+	// Compare fixed-length digests in constant time, so response timing
+	// reveals neither the secret's length nor how much of a guess matched.
+	const digest = (input: string) => createHash("sha256").update(input).digest();
+	return timingSafeEqual(digest(token), digest(secret));
 }
 
 export function mailLayout(params: {

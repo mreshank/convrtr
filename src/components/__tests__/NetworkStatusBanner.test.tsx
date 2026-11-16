@@ -77,4 +77,28 @@ describe("NetworkStatusBanner", () => {
 		await waitFor(() => expect(getPendingQueue()).toHaveLength(1));
 		expect(container.textContent ?? "").not.toMatch(/SYNC|DELIVERY FAILED/);
 	});
+
+	it("does not call it a failure when another tab is delivering", async () => {
+		enqueueSubmission(payload);
+		const fetchMock = vi.fn(async () => json({ ok: true }));
+		vi.stubGlobal("fetch", fetchMock);
+		vi.stubGlobal("navigator", {
+			...navigator,
+			onLine: true,
+			locks: {
+				request: (
+					_name: string,
+					_options: unknown,
+					callback: (lock: null) => unknown,
+				) => Promise.resolve(callback(null)),
+			},
+		});
+		const { container } = render(<NetworkStatusBanner />);
+		expect(await screen.findByText(/SYNC 1 ITEM/)).toBeTruthy();
+		await act(async () => {
+			await Promise.resolve();
+		});
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(container.textContent ?? "").not.toMatch(/DELIVERY FAILED/);
+	});
 });

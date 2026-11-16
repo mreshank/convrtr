@@ -62,10 +62,17 @@
 		"test": "vitest run"
 	},
 	"dependencies": {
+		"7z-wasm": "^1.2.0",
+		"@breezystack/lamejs": "^1.2.7",
+		"@jsquash/resize": "^2.1.1",
 		"apache-arrow": "^21.2.0",
 		"fflate": "^0.8.3",
+		"gifenc": "^1.0.3",
 		"hyparquet": "^1.31.1",
+		"mediabunny": "^1.55.5",
+		"pdf-lib": "^1.17.1",
 		"silk-wasm": "^3.7.1",
+		"sql.js": "^1.14.2",
 		"zod": "^4.4.3"
 	}
 }

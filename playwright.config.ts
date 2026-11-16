@@ -3,6 +3,23 @@ import { defineConfig } from "@playwright/test";
 const PORT = 4173;
 const baseURL = `http://localhost:${PORT}`;
 
+// The static build reads NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY from these files.
+// Load them here as well (Next's precedence: the first file that sets a
+// variable wins) so e2e/network-guard.ts knows which Clerk host the build
+// under test talks to.
+for (const file of [
+	".env.production.local",
+	".env.local",
+	".env.production",
+	".env",
+]) {
+	try {
+		process.loadEnvFile(file);
+	} catch {
+		// File absent (always the case in CI): nothing to load.
+	}
+}
+
 export default defineConfig({
 	testDir: "./e2e",
 	timeout: 60_000,

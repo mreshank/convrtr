@@ -76,12 +76,12 @@ async function main() {
 	});
 
 	await mkdir(outDir, { recursive: true });
+	// Only out/ is deployed (vercel.json outputDirectory). A copy in public/
+	// would be an untracked file after every build, and the next build would
+	// copy that stale worker into out/ before this script runs.
 	await writeFile(join(outDir, "sw.js"), source);
-	const publicDir = join(here, "..", "public");
-	await mkdir(publicDir, { recursive: true });
-	await writeFile(join(publicDir, "sw.js"), source);
 	console.log(
-		`wrote out/sw.js & public/sw.js — ${precacheUrls.length} precached URLs, caches "${shellCache}" / "${runtimeCache}" / "${workerScriptCache}"`,
+		`wrote out/sw.js — ${precacheUrls.length} precached URLs, caches "${shellCache}" / "${runtimeCache}" / "${workerScriptCache}"`,
 	);
 }
 
@@ -136,6 +136,9 @@ async function collectPrecacheUrls() {
 		const relativePath = relative(outDir, absolutePath).split(sep).join("/");
 		const ext = extname(relativePath);
 		if (EXCLUDED_EXTENSIONS.has(ext)) continue;
+		// The worker never precaches itself: browsers fetch sw.js directly
+		// to check for updates, and a cached copy is only ever stale.
+		if (relativePath === "sw.js") continue;
 		// The ffmpeg.wasm core, whole directory. Its .wasm is already excluded
 		// by extension, but its 109KB loader is a .js and would otherwise be
 		// fetched on install by every visitor — including the overwhelming
@@ -330,6 +333,10 @@ self.addEventListener("fetch", (event) => {
 
 	const url = new URL(request.url);
 	if (url.origin !== self.location.origin) return;
+	// Serverless functions answer per request (and per admin secret). A
+	// cache-first copy froze the admin subscriber list and served it back
+	// without the secret, so API calls always go straight to the network.
+	if (url.pathname.startsWith("/api/")) return;
 
 	if (request.destination === "worker" || request.destination === "sharedworker") {
 		event.respondWith(workerScriptResponse(request));

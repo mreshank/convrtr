@@ -49,7 +49,7 @@ export const sccToSrt: Tool = {
 			},
 			{
 				q: "Are musical notes and special characters supported?",
-				a: "Yes. CEA-608 special character codes such as musical notes (♪), Spanish inverted punctuation, accented vowels, and trademark symbols are cleanly decoded into UTF-8 text.",
+				a: "Yes. CEA-608 special character codes such as the music note, Spanish inverted punctuation, accented vowels, and trademark symbols are cleanly decoded into UTF-8 text.",
 			},
 			{
 				q: "Are my caption files uploaded to a server?",

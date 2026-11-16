@@ -39,6 +39,8 @@ convrtr track.flac --to mp3 --output ./dist/track.mp3
 convrtr document.srt --to vtt
 ```
 
+Without `--output`, the result is written to the current directory as `<name>.<target>`. The input is never overwritten: a same-format run such as `convrtr logo.svg --to svg` writes `logo-converted.svg`, and an `--output` path equal to the input is refused.
+
 ### Inspect Conversion Routes
 
 Check if direct or multi-hop path exists between formats:

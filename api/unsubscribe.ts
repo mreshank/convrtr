@@ -60,6 +60,24 @@ function page(title: string, bodyHtml: string): string {
 	);
 }
 
+/** Per-instance memory of confirmation links sent to an address. */
+const confirmationSentAt = new Map<string, number>();
+const CONFIRMATION_WINDOW_MS = 15 * 60_000;
+
+function confirmationRecentlySent(email: string): boolean {
+	const sentAt = confirmationSentAt.get(email);
+	return sentAt !== undefined && Date.now() - sentAt < CONFIRMATION_WINDOW_MS;
+}
+
+function recordConfirmationSent(email: string): void {
+	if (confirmationSentAt.size > 5000) {
+		for (const key of [...confirmationSentAt.keys()].slice(0, 1000)) {
+			confirmationSentAt.delete(key);
+		}
+	}
+	confirmationSentAt.set(email, Date.now());
+}
+
 function firstString(value: unknown): string {
 	if (Array.isArray(value)) return String(value[0] ?? "");
 	return value === undefined || value === null ? "" : String(value);
@@ -189,6 +207,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 		}
 		// No token: prove ownership of the address before acting on it. The
 		// response is identical whether or not the address is subscribed.
+		const checkInbox = () =>
+			reply(
+				202,
+				"CHECK YOUR INBOX",
+				`<p>A confirmation link was sent to ${escapeHtml(email)}.</p>`,
+				{ ok: true, confirmationSent: true },
+			);
+		// Anyone can name any address here, so one address gets at most one
+		// confirmation per window: the endpoint cannot be used to flood an
+		// inbox. A repeat gets the same answer; the first link still works.
+		if (confirmationRecentlySent(email)) return checkInbox();
 		const link = unsubscribeUrl(email);
 		const { error: linkError } = await getResend().emails.send({
 			from: getMailFrom(),
@@ -196,6 +225,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 			subject: "Confirm unsubscribe from convrtr",
 			text: `Someone asked to stop convrtr email to ${email}.\n\nConfirm here: ${link}\n\nIf this was not you, ignore this message.`,
 		});
+		if (!linkError) recordConfirmationSent(email);
 		if (linkError) {
 			logResendError("confirmation link email rejected", linkError);
 			return reply(
@@ -205,12 +235,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 				{ error: "Unsubscribe failed" },
 			);
 		}
-		return reply(
-			202,
-			"CHECK YOUR INBOX",
-			`<p>A confirmation link was sent to ${escapeHtml(email)}.</p>`,
-			{ ok: true, confirmationSent: true },
-		);
+		return checkInbox();
 	}
 
 	let outcome: UnsubscribeOutcome;

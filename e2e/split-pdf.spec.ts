@@ -112,7 +112,10 @@ test("splits into pages that keep their original content", async ({ page }) => {
 
 	await page.goto("/document/split-pdf");
 	await expect(
-		page.getByRole("heading", { name: "Split a PDF into separate pages" }),
+		page.getByRole("heading", {
+			level: 1,
+			name: "Split a PDF into separate pages",
+		}),
 	).toBeVisible();
 
 	await page.setInputFiles("input[type=file]", source);

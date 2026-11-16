@@ -93,7 +93,7 @@ test("merges several PDFs in order, keeping every page's content", async ({
 
 	await page.goto("/document/merge-pdf");
 	await expect(
-		page.getByRole("heading", { name: "Merge PDF files" }),
+		page.getByRole("heading", { level: 1, name: "Merge PDF files" }),
 	).toBeVisible();
 
 	// All three at once: the combining path, not the batch path.

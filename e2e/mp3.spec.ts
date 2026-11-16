@@ -34,7 +34,7 @@ test("encodes a real MP3 and states what it cost", async ({ page }) => {
 
 	await page.goto("/audio/wav-to-mp3");
 	await expect(
-		page.getByRole("heading", { name: "Convert WAV to MP3" }),
+		page.getByRole("heading", { level: 1, name: "Convert WAV to MP3" }),
 	).toBeVisible();
 
 	await page.setInputFiles("input[type=file]", "e2e/fixtures/sample.wav");

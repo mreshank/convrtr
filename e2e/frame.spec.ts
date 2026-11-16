@@ -118,7 +118,10 @@ test("extracts the frame at the chosen moment, not simply the first", async ({
 
 	await page.goto("/video/frame-to-png");
 	await expect(
-		page.getByRole("heading", { name: "Extract a video frame as PNG" }),
+		page.getByRole("heading", {
+			level: 1,
+			name: "Extract a video frame as PNG",
+		}),
 	).toBeVisible();
 
 	await page.setInputFiles("input[type=file]", fixture);

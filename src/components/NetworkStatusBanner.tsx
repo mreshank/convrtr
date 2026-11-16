@@ -43,10 +43,15 @@ export function NetworkStatusBanner() {
 			const visibleBefore = getVisiblePendingCount();
 			setIsFlushing(true);
 			try {
-				const { flushedCount, failedCount } = await flushPendingSubmissions();
+				const { flushedCount, failedCount, busy } =
+					await flushPendingSubmissions();
 				const visibleAfter = getVisiblePendingCount();
 				setPendingCount(visibleAfter);
-				if (visibleBefore > 0) {
+				if (busy) {
+					// Another tab is delivering these right now; its writes reach
+					// this tab through the `storage` event. Nothing failed.
+					if (announce) showMessage("ANOTHER TAB IS SENDING SAVED ITEMS");
+				} else if (visibleBefore > 0) {
 					showMessage(
 						describeFlush(
 							Math.max(0, visibleBefore - visibleAfter),

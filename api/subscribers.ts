@@ -31,6 +31,10 @@ type ResendError = {
 };
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
+	// Subscriber addresses must never sit in a browser, CDN or service-worker
+	// cache, where they would outlive the admin session and could be read
+	// back without the secret.
+	res.setHeader("Cache-Control", "no-store");
 	if (req.method !== "GET" && req.method !== "POST") {
 		res.setHeader("Allow", "GET, POST");
 		return res.status(405).json({ error: "Method not allowed" });

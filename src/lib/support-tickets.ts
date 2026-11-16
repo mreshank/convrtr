@@ -23,7 +23,9 @@ import {
 	deliverToMaintainer,
 	enqueueSubmission,
 	type FormPayload,
+	releaseQueuedSubmission,
 	removeQueuedSubmission,
+	SEND_OWNERSHIP_MS,
 } from "@/lib/form-dispatch";
 import { maskPii, maskPiiDeep } from "@/lib/pii-mask";
 
@@ -97,17 +99,16 @@ const STAGED_KEY = "convrtr_staged_error_report_v1";
 const MAX_STORED = 200;
 /**
  * Failures that arrive while a report is in flight are gathered and sent
- * together. The spacing keeps a large failing batch under `/api/send`'s
- * 10-per-minute limit (shared with the visitor's own forms) and the Resend
- * quota, without dropping a single failure.
+ * together. At one report per 10 s a large failing batch uses 6 of
+ * `/api/send`'s 10 sends per minute per IP, leaving 4 for the visitor's own
+ * forms, and stays well inside the Resend quota, without dropping a single
+ * failure (a longer wait only makes the next digest bigger).
  */
-const DIGEST_SPACING_MS = 6500;
+const DIGEST_SPACING_MS = 10_000;
 /** Below `/api/send`'s 20000-character diagnostics limit. */
 const DIGEST_MAX_CHARS = 16000;
 /** Below `/api/send`'s 8000-character message limit. */
 const DIGEST_MESSAGE_MAX = 7500;
-/** How long an in-flight send owns its queued copy before retries may. */
-const SEND_OWNERSHIP_MS = 30_000;
 
 function storage(): Storage | null {
 	if (typeof window === "undefined") return null;
@@ -293,7 +294,10 @@ async function deliverBatch(
 	});
 	let delivered = false;
 	try {
-		delivered = await deliverToMaintainer(payload);
+		delivered = await deliverToMaintainer(payload, {
+			submissionId: queued?.queueId,
+			submittedAt: queued?.queuedAt,
+		});
 	} catch {
 		delivered = false;
 	}
@@ -301,6 +305,7 @@ async function deliverBatch(
 		if (queued) removeQueuedSubmission(queued.queueId);
 		return "sent";
 	}
+	if (queued) releaseQueuedSubmission(queued.queueId);
 	return queued ? "queued" : "failed";
 }
 

@@ -6,6 +6,7 @@ import {
 	enqueueSubmission,
 	flushPendingSubmissions,
 	getPendingQueue,
+	getVisiblePendingCount,
 } from "../form-dispatch";
 
 describe("form-dispatch", () => {
@@ -242,5 +243,98 @@ describe("form-dispatch delivery", () => {
 		const result = await flushPendingSubmissions();
 		expect(result).toEqual({ flushedCount: 1, failedCount: 0 });
 		expect(getPendingQueue()).toHaveLength(0);
+	});
+
+	/** Records the JSON body of every intake call. */
+	function stubIntake(
+		answer: (attempt: number) => Response | Promise<Response>,
+	) {
+		const bodies: Array<Record<string, unknown>> = [];
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = typeof input === "string" ? input : String(input);
+				if (url !== "/api/send") return json({ success: "false" });
+				bodies.push(JSON.parse(String(init?.body)));
+				return answer(bodies.length);
+			}),
+		);
+		return bodies;
+	}
+
+	it("saves a message before sending it, so closing the tab cannot lose it", async () => {
+		let answer: (res: Response) => void = () => {};
+		stubIntake(
+			() =>
+				new Promise<Response>((resolve) => {
+					answer = resolve;
+				}),
+		);
+		const sending = dispatchFormSubmission(payload);
+		await vi.waitFor(() => expect(getPendingQueue()).toHaveLength(1));
+		// Owned by the send in flight: not offered for retry, not shown as
+		// pending to the visitor while the spinner is still up.
+		expect(getPendingQueue()[0]?.sendingUntil).toBeGreaterThan(Date.now());
+		expect(getVisiblePendingCount()).toBe(0);
+		answer(json({ ok: true }));
+		const result = await sending;
+		expect(result.mode).toBe("online_transmitted");
+		expect(getPendingQueue()).toHaveLength(0);
+	});
+
+	it("hands a failed send to the retry queue at once", async () => {
+		stubIntake(() => new Response("", { status: 503 }));
+		const result = await dispatchFormSubmission(payload);
+		expect(result.queued).toBe(true);
+		expect(getPendingQueue()[0]?.sendingUntil).toBeUndefined();
+		expect(getVisiblePendingCount()).toBe(1);
+	});
+
+	it("sends the same submission id and time on every attempt", async () => {
+		const bodies = stubIntake((attempt) =>
+			attempt === 1 ? new Response("", { status: 503 }) : json({ ok: true }),
+		);
+		await dispatchFormSubmission(payload);
+		await flushPendingSubmissions();
+		expect(bodies).toHaveLength(2);
+		const [first, retry] = bodies;
+		expect(first?.submissionId).toMatch(/^q_/);
+		expect(retry?.submissionId).toBe(first?.submissionId);
+		expect(retry?.submittedAt).toBe(first?.submittedAt);
+		expect(getPendingQueue()).toHaveLength(0);
+	});
+
+	it("retries only a few automatic reports per flush, and every visible one", async () => {
+		for (let i = 0; i < 6; i++) {
+			enqueueSubmission({ ...payload, message: `auto ${i}` }, { silent: true });
+		}
+		enqueueSubmission({ ...payload, message: "typed by the visitor" });
+		const bodies = stubIntake(() => json({ ok: true }));
+		const result = await flushPendingSubmissions();
+		expect(bodies.map((b) => b.message)).toContain("typed by the visitor");
+		expect(result.flushedCount).toBe(5);
+		const left = getPendingQueue();
+		expect(left).toHaveLength(2);
+		expect(left.every((q) => q.silent)).toBe(true);
+	});
+
+	it("reports a flush held by another tab as busy, not failed", async () => {
+		enqueueSubmission(payload);
+		const calls = stubFetch(() => json({ ok: true }));
+		vi.stubGlobal("navigator", {
+			...navigator,
+			onLine: true,
+			locks: {
+				request: (
+					_name: string,
+					_options: unknown,
+					callback: (lock: null) => unknown,
+				) => Promise.resolve(callback(null)),
+			},
+		});
+		const result = await flushPendingSubmissions();
+		expect(result.busy).toBe(true);
+		expect(calls).toHaveLength(0);
+		expect(getPendingQueue()).toHaveLength(1);
 	});
 });

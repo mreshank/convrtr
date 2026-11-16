@@ -8,6 +8,7 @@ import {
 	getHistory,
 } from "@/core/history/store";
 import type { ConversionHistoryRecord } from "@/core/history/types";
+import { flushPendingSubmissions } from "@/lib/form-dispatch";
 import { formatBytes, formatDuration } from "@/lib/format";
 import { SITE } from "@/lib/site";
 import "./extension.css";
@@ -94,6 +95,21 @@ export function ExtensionApp({ mode }: ExtensionAppProps) {
 		);
 		setStatusNotice(`Staged text snippet "${filename}" for conversion`);
 		setTimeout(() => setStatusNotice(null), 4000);
+	}, []);
+
+	// Deliver anything saved for retry in this extension's own storage: failure
+	// reports left over when a popup closed mid-send, or messages that could
+	// not be delivered offline. The website's banner does this for the site,
+	// but extension storage is separate and nothing else would ever send it.
+	useEffect(() => {
+		const flush = () => {
+			void flushPendingSubmissions().catch(() => {
+				// Still saved; the next open or reconnect tries again.
+			});
+		};
+		if (navigator.onLine) flush();
+		window.addEventListener("online", flush);
+		return () => window.removeEventListener("online", flush);
 	}, []);
 
 	// Listen for drag-and-drop URL fetch events from MasterConverterClient

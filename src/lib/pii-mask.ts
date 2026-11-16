@@ -3,7 +3,8 @@
  * text bound for the maintainer inbox (automatic failure reports).
  *
  * Masked: email addresses, payment card numbers (Luhn-checked), US SSNs,
- * IBANs, phone numbers written with separators or a leading +, IPv4/IPv6
+ * IBANs, phone numbers written with separators or a leading + (any
+ * grouping), IPv4/IPv6 (full and compressed)
  * addresses, the account name inside home-directory paths, and secrets in
  * URL query strings (token/key/password/... parameters).
  *
@@ -20,6 +21,12 @@ const SSN = /\b\d{3}-\d{2}-\d{4}\b/g;
 const IBAN = /\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b/g;
 /** 13-19 digits, optionally grouped by single spaces or dashes. */
 const CARD_CANDIDATE = /\b\d(?:[ -]?\d){12,18}\b/g;
+/**
+ * International numbers: a leading + is a strong enough signal to accept any
+ * grouping ("+91 98765 43210", "+33 6 12 34 56 78", "+14155552671"). E.164
+ * allows at most 15 digits; at least 8 keeps "+05:30" and "+12.5%" intact.
+ */
+const INTL_PHONE = /(?<![\w+])\+(?:[ .()-]*\d){8,15}(?!\d)/g;
 /** Separators required so sizes, timestamps and ids are not mistaken for phones. */
 const PHONE =
 	/(?<![\w.])(?:\+\d{1,3}[ .-]?)?(?:\(\d{2,4}\)[ .-]?|\d{2,4}[ .-])\d{3,4}[ .-]\d{3,5}(?![\w.])/g;
@@ -27,10 +34,15 @@ const PHONE =
 const IPV4 =
 	/(?<![\w/.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\w.])/g;
 const IPV6 = /(?<![\w:])(?:[A-Fa-f0-9]{1,4}:){4,7}[A-Fa-f0-9]{1,4}(?![\w:])/g;
+/** Compressed form ("2001:db8::1", "fe80::1", "::1"). */
+const IPV6_COMPRESSED =
+	/(?<![\w:])(?:[A-Fa-f0-9]{1,4}(?::[A-Fa-f0-9]{1,4}){0,6})?::(?:[A-Fa-f0-9]{1,4}(?::[A-Fa-f0-9]{1,4}){0,6})?(?![\w:])/g;
 const HOME_PATHS: Array<[RegExp, string]> = [
 	[/(\/Users\/)[^/\s]+/g, "$1[USER]"],
 	[/(\/home\/)[^/\s]+/g, "$1[USER]"],
-	[/([A-Za-z]:\\\\?Users\\\\?)[^\\\s]+/g, "$1[USER]"],
+	// Windows account folders may contain spaces (C:\Users\Jane Doe\...):
+	// take the whole segment when a backslash follows, else up to whitespace.
+	[/([A-Za-z]:\\\\?Users\\\\?)(?:[^\\\r\n]+(?=\\)|[^\\\s]+)/g, "$1[USER]"],
 ];
 const SECRET_QUERY =
 	/([?&](?:token|access_token|auth|key|api_key|apikey|password|pass|pwd|secret|session|sig|signature|code)=)[^&#\s]+/gi;
@@ -77,11 +89,17 @@ export function maskPii(text: string): string {
 		// timestamps (which start with 1) out of the Luhn coin-flip.
 		return /^[3-6]/.test(digits) && luhnValid(digits) ? "[CARD]" : match;
 	});
+	out = out.replace(INTL_PHONE, "[PHONE]");
 	out = out.replace(PHONE, (match) =>
 		match.replace(/\D/g, "").length >= 9 ? "[PHONE]" : match,
 	);
 	out = out.replace(IPV4, "[IP]");
 	out = out.replace(IPV6, "[IP]");
+	out = out.replace(IPV6_COMPRESSED, (match) =>
+		// A bare "::" (or one without any digit, like a C++ "ab::cd") is not
+		// an address; real compressed addresses carry at least one digit.
+		/\d/.test(match) && match !== "::" ? "[IP]" : match,
+	);
 	return out;
 }
 

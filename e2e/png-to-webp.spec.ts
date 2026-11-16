@@ -14,7 +14,7 @@ test("converts a PNG to WebP entirely in the browser with zero bytes uploaded", 
 	await page.goto("/image/png-to-webp");
 
 	await expect(
-		page.getByRole("heading", { name: "Convert PNG to WebP" }),
+		page.getByRole("heading", { level: 1, name: "Convert PNG to WebP" }),
 	).toBeVisible();
 	// Fidelity is shown as a scored ring (FidelityScore), not a text badge —
 	// its accessible name still states the guarantee in words.

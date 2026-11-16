@@ -224,6 +224,76 @@ describe("/api/send", () => {
 		);
 		expect(res.capturedStatus).toBe(200);
 	});
+
+	it("makes a client's retries of one message idempotent", async () => {
+		const submittedAt = new Date(Date.now() - 60 * 60_000).toISOString();
+		const body = {
+			type: "feedback",
+			email: "user@example.com",
+			message: "real user feedback",
+			submissionId: "q_mhx1abc_k3j9zq",
+			submittedAt,
+		};
+		for (const ip of ["10.5.5.1", "10.5.5.2"]) {
+			const res = makeRes();
+			await sendHandler(
+				makeReq({ body, headers: { "x-forwarded-for": ip } }),
+				asRes(res),
+			);
+			expect(res.capturedStatus).toBe(200);
+		}
+		const calls = mocks.emailsSend.mock.calls;
+		expect(calls).toHaveLength(4);
+		const [first, firstReceipt, retry, retryReceipt] = calls;
+		// Same key and byte-identical payload, so Resend sends it only once.
+		expect(first?.[1]?.idempotencyKey).toMatch(/^convrtr-send-/);
+		expect(retry?.[1]).toEqual(first?.[1]);
+		expect(retry?.[0]).toEqual(first?.[0]);
+		expect(retryReceipt?.[1]).toEqual(firstReceipt?.[1]);
+		expect(firstReceipt?.[1]?.idempotencyKey).not.toBe(
+			first?.[1]?.idempotencyKey,
+		);
+		// Stamped with when the visitor sent it, not when the retry arrived.
+		expect(first?.[0].text).toContain(`Date: ${submittedAt}`);
+	});
+
+	it("never shares an idempotency key between different messages", async () => {
+		for (const [ip, message] of [
+			["10.5.6.1", "first message"],
+			["10.5.6.2", "second message"],
+		] as const) {
+			await sendHandler(
+				makeReq({
+					body: { type: "contact", message, submissionId: "q_same_id_1" },
+					headers: { "x-forwarded-for": ip },
+				}),
+				asRes(makeRes()),
+			);
+		}
+		const [a, b] = mocks.emailsSend.mock.calls;
+		expect(a?.[1]?.idempotencyKey).toBeTruthy();
+		expect(a?.[1]?.idempotencyKey).not.toBe(b?.[1]?.idempotencyKey);
+	});
+
+	it("ignores a malformed id or an implausible submission time", async () => {
+		const res = makeRes();
+		await sendHandler(
+			makeReq({
+				body: {
+					type: "contact",
+					message: "hello there",
+					submissionId: "<script>",
+					submittedAt: "2999-01-01T00:00:00.000Z",
+				},
+				headers: { "x-forwarded-for": "10.5.7.1" },
+			}),
+			asRes(res),
+		);
+		expect(res.capturedStatus).toBe(200);
+		const [payload, options] = mocks.emailsSend.mock.calls[0] ?? [];
+		expect(options).toBeUndefined();
+		expect(payload.text).not.toContain("2999");
+	});
 });
 
 describe("/api/subscribe", () => {
@@ -441,6 +511,38 @@ describe("/api/unsubscribe", () => {
 		expect(mail.text).toContain("token=");
 	});
 
+	it("sends one confirmation per address per window, whoever asks", async () => {
+		const target = "flood-target@example.com";
+		for (const n of [21, 22, 23]) {
+			const res = makeRes();
+			await unsubscribeHandler(
+				makeReq({ body: { email: target }, headers: ipHeaders(n) }),
+				asRes(res),
+			);
+			// The answer never reveals that the request was throttled.
+			expect(res.capturedStatus).toBe(202);
+		}
+		expect(mocks.emailsSend).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not count a confirmation that failed to send", async () => {
+		const target = "retry-after-failure@example.com";
+		mocks.emailsSend.mockResolvedValueOnce(resendRejection("quota"));
+		const failed = makeRes();
+		await unsubscribeHandler(
+			makeReq({ body: { email: target }, headers: ipHeaders(24) }),
+			asRes(failed),
+		);
+		expect(failed.capturedStatus).toBe(502);
+		const retried = makeRes();
+		await unsubscribeHandler(
+			makeReq({ body: { email: target }, headers: ipHeaders(25) }),
+			asRes(retried),
+		);
+		expect(retried.capturedStatus).toBe(202);
+		expect(mocks.emailsSend).toHaveBeenCalledTimes(2);
+	});
+
 	it("falls back to flagging the contact when removal is rejected", async () => {
 		vi.stubEnv("RESEND_AUDIENCE_ID", "aud-1");
 		mocks.contactsRemove.mockResolvedValueOnce(
@@ -506,6 +608,17 @@ describe("/api/subscribers", () => {
 			asRes(res),
 		);
 		expect(res.capturedStatus).toBe(401);
+	});
+
+	it("forbids caching the subscriber list anywhere", async () => {
+		vi.stubEnv("RESEND_AUDIENCE_ID", "aud-1");
+		const res = makeRes();
+		await subscribersHandler(
+			makeReq({ method: "GET", headers: auth(9) }),
+			asRes(res),
+		);
+		expect(res.capturedStatus).toBe(200);
+		expect(res.headers["cache-control"]).toBe("no-store");
 	});
 
 	it("reports a missing audience instead of an empty list", async () => {
@@ -701,11 +814,24 @@ describe("/api/campaign", () => {
 		);
 		const res = makeRes();
 		await campaignHandler(
-			makeReq({ body: { dryRun: true }, headers: auth(3) }),
+			makeReq({ body: { ...validBody, dryRun: true }, headers: auth(3) }),
 			asRes(res),
 		);
 		expect(res.payload).toMatchObject({ ok: true, recipients: 2 });
 		expect(mocks.batchSend).not.toHaveBeenCalled();
+	});
+
+	it("rejects on the dry run what the real send would reject", async () => {
+		const res = makeRes();
+		await campaignHandler(
+			makeReq({
+				body: { subject: "Hi", bodyMarkdown: "Body text", dryRun: true },
+				headers: auth(5),
+			}),
+			asRes(res),
+		);
+		expect(res.capturedStatus).toBe(400);
+		expect(mocks.contactsList).not.toHaveBeenCalled();
 	});
 
 	it("fails closed without an audience", async () => {

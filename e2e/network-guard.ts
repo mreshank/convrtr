@@ -40,9 +40,75 @@ export const ALLOWED_MAIL_ENDPOINTS = new Set([
 	"/api/subscribe",
 	"/api/unsubscribe",
 	"/api/campaign",
+	"/api/subscribers",
 ]);
 
 const MAX_MAIL_BODY_BYTES = 64 * 1024;
+
+/**
+ * The publishable key AuthProvider falls back to when none is configured
+ * (CI, forks). It encodes the unroutable host `clerk.example.com`.
+ */
+const CLERK_FALLBACK_PUBLISHABLE_KEY = "pk_test_Y2xlcmsuZXhhbXBsZS5jb20k";
+
+/**
+ * A Clerk publishable key is `pk_<env>_` + base64("<frontend-api-host>$").
+ * Decoding it yields the one host the auth SDK is configured to talk to.
+ */
+export function clerkHostFromPublishableKey(key: string): string | null {
+	const match = /^pk_(?:test|live)_(.+)$/.exec(key.trim());
+	if (!match?.[1]) return null;
+	try {
+		const decoded = Buffer.from(match[1], "base64").toString("utf8");
+		const host = decoded.replace(/\$$/, "").trim().toLowerCase();
+		return /^[a-z0-9.-]+$/.test(host) ? host : null;
+	} catch {
+		return null;
+	}
+}
+
+function configuredClerkHosts(): Set<string> {
+	const hosts = new Set<string>();
+	for (const key of [
+		CLERK_FALLBACK_PUBLISHABLE_KEY,
+		process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY ?? "",
+	]) {
+		const host = clerkHostFromPublishableKey(key);
+		if (host) hosts.add(host);
+	}
+	return hosts;
+}
+
+/**
+ * Hosts owned by Clerk itself. `*.clerk.accounts.dev` is every development
+ * instance's frontend API; the other two serve avatars and the SDK's
+ * development-mode telemetry.
+ */
+const CLERK_OWNED_HOST_SUFFIXES = [".clerk.accounts.dev"];
+const CLERK_OWNED_HOSTS = new Set(["img.clerk.com", "clerk-telemetry.com"]);
+
+/**
+ * Account sign-in (Clerk) loads its SDK and session state cross-origin on
+ * every page, file or no file. That traffic is auth metadata, not file bytes,
+ * so it is allowed, but only to Clerk hosts (the configured instance or a
+ * Clerk-owned domain) and only with a body far smaller than any file. Every
+ * other cross-origin request stays suspicious.
+ */
+export function isAllowedAuthRequest(request: Request): boolean {
+	let host = "";
+	try {
+		host = new URL(request.url()).hostname.toLowerCase();
+	} catch {
+		return false;
+	}
+	const isClerkHost =
+		configuredClerkHosts().has(host) ||
+		CLERK_OWNED_HOSTS.has(host) ||
+		CLERK_OWNED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix));
+	if (!isClerkHost) return false;
+	const postData = request.postDataBuffer();
+	return postData === null || postData.length <= MAX_MAIL_BODY_BYTES;
+}
 
 function isAllowedMailRequest(request: Request): boolean {
 	let pathname = "";
@@ -71,11 +137,12 @@ function isAllowedMailRequest(request: Request): boolean {
  *
  * The order of these checks matters:
  *
- * 1. Any cross-origin request is suspicious, full stop, regardless of
- *    method or body. This is what actually catches a `<img
- *    src="https://evil.example/…">` beacon, a cross-origin WebSocket
- *    handshake, or any other GET-shaped exfiltration path — none of which
- *    carry a request body for a body check to catch.
+ * 1. Any cross-origin request is suspicious, regardless of method or body,
+ *    unless it is small auth traffic to Clerk (`isAllowedAuthRequest`).
+ *    This is what actually catches a `<img src="https://evil.example/…">`
+ *    beacon, a cross-origin WebSocket handshake, or any other GET-shaped
+ *    exfiltration path — none of which carry a request body for a body
+ *    check to catch.
  * 2. Only once a request is known to be same-origin do method/body/resource
  *    type get to exempt it: a same-origin GET/HEAD of one of the app's own
  *    static resource types is the app loading itself, not a leak.
@@ -97,7 +164,7 @@ export function isSuspiciousRequest(
 		sameOrigin = false;
 	}
 
-	if (!sameOrigin) return true;
+	if (!sameOrigin) return !isAllowedAuthRequest(request);
 
 	if (isAllowedMailRequest(request)) return false;
 

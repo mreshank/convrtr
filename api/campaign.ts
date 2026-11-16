@@ -65,13 +65,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 	const bodyMarkdown = String(req.body?.bodyMarkdown ?? req.body?.body ?? "");
 	const dryRun = req.body?.dryRun === true;
 
-	if (!dryRun) {
-		if (subject.length < 4) {
-			return res.status(400).json({ error: "Subject too short" });
-		}
-		if (bodyMarkdown.trim().length < 4 || bodyMarkdown.length > MAX_BODY) {
-			return res.status(400).json({ error: "Body must be 4-20000 characters" });
-		}
+	// Validated on the dry run too: it is the first step of a send, and a
+	// dry run that approves a campaign the real send then rejects would
+	// tell the admin "confirm to dispatch" for something that cannot go.
+	if (subject.length < 4) {
+		return res.status(400).json({ error: "Subject too short" });
+	}
+	if (bodyMarkdown.trim().length < 4 || bodyMarkdown.length > MAX_BODY) {
+		return res.status(400).json({ error: "Body must be 4-20000 characters" });
 	}
 
 	const audienceId = getAudienceId();

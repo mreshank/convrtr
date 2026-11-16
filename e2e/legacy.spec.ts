@@ -42,7 +42,7 @@ test("converts AVI to MP4, after asking to download the converter", async ({
 
 	await page.goto("/video/avi-to-mp4");
 	await expect(
-		page.getByRole("heading", { name: "Convert AVI to MP4" }),
+		page.getByRole("heading", { level: 1, name: "Convert AVI to MP4" }),
 	).toBeVisible();
 
 	await page.setInputFiles("input[type=file]", "e2e/fixtures/sample.avi");

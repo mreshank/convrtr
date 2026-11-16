@@ -176,9 +176,20 @@ async function main() {
 	const inputSizeKb = (inputStat.size / 1024).toFixed(1);
 	const inExt = extname(inputFile).replace(/^\./, "").toLowerCase();
 
+	// Never write over the input. Same-format tools (svg --to svg, pdf
+	// --to pdf) would otherwise replace the original with no copy left.
+	const inputPath = resolve(inputFile);
 	if (!outputPath) {
 		const base = basename(inputFile, extname(inputFile));
 		outputPath = resolve(process.cwd(), `${base}.${targetFormat}`);
+		if (outputPath === inputPath) {
+			outputPath = resolve(process.cwd(), `${base}-converted.${targetFormat}`);
+		}
+	} else if (resolve(outputPath) === inputPath) {
+		console.error(
+			"ERROR: Output path is the input file. Choose a different --output path.",
+		);
+		process.exit(1);
 	}
 
 	printBanner();

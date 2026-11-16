@@ -46,6 +46,7 @@ import {
 	formatDuration,
 	formatPercent,
 } from "@/lib/format";
+import { consumeLaunchedFiles } from "@/lib/launch-queue";
 import { CHROME_EXTENSION_URL } from "@/lib/site";
 import { fileAutoTicket } from "@/lib/support-tickets";
 
@@ -696,6 +697,8 @@ export function MasterConverterClient({
 		if (staged.length > 0) {
 			handleFiles(staged);
 		}
+		// Files opened with the installed app (manifest file_handlers).
+		consumeLaunchedFiles(handleFiles);
 
 		const onIngest = (
 			e: CustomEvent<{ files: (File | StagedConversion)[] }>,

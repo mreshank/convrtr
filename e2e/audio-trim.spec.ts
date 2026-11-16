@@ -52,7 +52,7 @@ test("trims WAV exactly on the sample, keeping those samples untouched", async (
 
 	await page.goto("/audio/trim-wav");
 	await expect(
-		page.getByRole("heading", { name: "Trim a WAV file" }),
+		page.getByRole("heading", { level: 1, name: "Trim a WAV file" }),
 	).toBeVisible();
 	await page.setInputFiles("input[type=file]", "e2e/fixtures/sample.wav");
 

@@ -11,7 +11,10 @@ test("extracts MP4 from an MLW file entirely in the browser with zero bytes uplo
 	await page.goto("/video/mlw-to-mp4");
 
 	await expect(
-		page.getByRole("heading", { name: "Extract MP4 video from an MLW file" }),
+		page.getByRole("heading", {
+			level: 1,
+			name: "Extract MP4 video from an MLW file",
+		}),
 	).toBeVisible();
 
 	await page.setInputFiles("input[type=file]", "e2e/fixtures/sample.mlw");

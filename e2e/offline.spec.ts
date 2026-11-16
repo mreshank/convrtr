@@ -38,7 +38,7 @@ test("converts offline after the WASM codec has been cached once online", async 
 }) => {
 	await page.goto("/image/png-to-webp");
 	await expect(
-		page.getByRole("heading", { name: "Convert PNG to WebP" }),
+		page.getByRole("heading", { level: 1, name: "Convert PNG to WebP" }),
 	).toBeVisible();
 
 	// Let the service worker install and precache the app shell before doing
@@ -64,7 +64,7 @@ test("converts offline after the WASM codec has been cached once online", async 
 		// be served from the precached shell.
 		await page.reload();
 		await expect(
-			page.getByRole("heading", { name: "Convert PNG to WebP" }),
+			page.getByRole("heading", { level: 1, name: "Convert PNG to WebP" }),
 		).toBeVisible();
 
 		// The file input is a fresh DOM node after reload, so the file has

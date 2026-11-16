@@ -11,6 +11,25 @@ describe("maskPii", () => {
 		);
 	});
 
+	it("masks international numbers in any grouping, inside file names too", () => {
+		for (const phone of [
+			"+14155552671",
+			"+44 7911 123456",
+			"+91 98765 43210",
+			"+91-98765-43210",
+			"+33 6 12 34 56 78",
+			"+49 151 23456789",
+		]) {
+			expect(maskPii(`ring ${phone} now`)).toBe("ring [PHONE] now");
+		}
+		expect(maskPii("WhatsApp Chat with +91 98765 43210.txt")).toBe(
+			"WhatsApp Chat with [PHONE].txt",
+		);
+		// Offsets and percentages are not phone numbers.
+		const notPhones = "2026-11-12T10:00:00+05:30 took +12.5% more";
+		expect(maskPii(notPhones)).toBe(notPhones);
+	});
+
 	it("masks payment and identity numbers", () => {
 		expect(maskPii("card 4111 1111 1111 1111 declined")).toBe(
 			"card [CARD] declined",
@@ -27,6 +46,18 @@ describe("maskPii", () => {
 			"/Users/[USER]/Desktop/a.png",
 		);
 		expect(maskPii("/home/alice/x")).toBe("/home/[USER]/x");
+		expect(maskPii("C:\\Users\\John Smith\\Desktop\\a.png")).toBe(
+			"C:\\Users\\[USER]\\Desktop\\a.png",
+		);
+		expect(maskPii("at C:\\Users\\jdoe failed")).toBe(
+			"at C:\\Users\\[USER] failed",
+		);
+		expect(maskPii("via 2001:db8::1 and fe80::1 and ::1")).toBe(
+			"via [IP] and [IP] and [IP]",
+		);
+		expect(maskPii("std::string threw in a::b")).toBe(
+			"std::string threw in a::b",
+		);
 		expect(maskPii("https://x.com/f?token=abc123&w=1")).toBe(
 			"https://x.com/f?token=[SECRET]&w=1",
 		);

@@ -9,7 +9,12 @@ test("blog index lists posts and each post links back to its tool", async ({
 	const suspicious = watchForSuspiciousRequests(page, () => appOrigin);
 
 	await page.goto("/blog");
-	await expect(page.getByRole("heading", { name: "Blog" })).toBeVisible();
+	await expect(
+		page.getByRole("heading", {
+			level: 1,
+			name: "Field notes on file formats",
+		}),
+	).toBeVisible();
 	await expect(
 		page.getByRole("link", { name: "How MLW Video Encryption Actually Works" }),
 	).toBeVisible();
@@ -20,6 +25,7 @@ test("blog index lists posts and each post links back to its tool", async ({
 	await expect(page).toHaveURL(/\/blog\/how-mlw-encryption-works$/);
 	await expect(
 		page.getByRole("heading", {
+			level: 1,
 			name: "How MLW Video Encryption Actually Works",
 		}),
 	).toBeVisible();

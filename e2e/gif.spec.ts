@@ -97,7 +97,7 @@ test("animates the chosen section, in order, at a real frame rate", async ({
 
 	await page.goto("/video/mp4-to-gif");
 	await expect(
-		page.getByRole("heading", { name: "Convert MP4 to GIF" }),
+		page.getByRole("heading", { level: 1, name: "Convert MP4 to GIF" }),
 	).toBeVisible();
 
 	await page.setInputFiles("input[type=file]", fixture);

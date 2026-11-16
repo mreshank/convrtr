@@ -32,24 +32,32 @@ const RESEND_ENDPOINT = "/api/send";
  *
  * Without this a stalled network leaves the feedback form spinning forever, and
  * in non-browser test environments carrying a real fetch implementation a slow
- * or hanging endpoint does the same to the suite. The race rejects on the
- * timer rather than cancelling the request, so the caller's catch path decides
- * what a slow network means — for a form that is "queue locally and fall back
- * to mail", which is exactly the right behaviour for an endpoint that is down.
+ * or hanging endpoint does the same to the suite. On the deadline the request
+ * is aborted (where AbortController exists) and the race rejects, so the
+ * caller's catch path decides what a slow network means.
  */
 async function postWithTimeout(
 	endpoint: string,
 	init: RequestInit,
 	timeoutMs = 4000,
 ): Promise<Response> {
+	const controller =
+		typeof AbortController === "undefined" ? undefined : new AbortController();
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const timerPromise = new Promise<never>((_resolve, reject) => {
 		timer = setTimeout(() => {
+			controller?.abort();
 			reject(new DOMException("Request timed out", "AbortError"));
 		}, timeoutMs);
 	});
 	try {
-		return await Promise.race([fetch(endpoint, init), timerPromise]);
+		return await Promise.race([
+			fetch(
+				endpoint,
+				controller ? { ...init, signal: controller.signal } : init,
+			),
+			timerPromise,
+		]);
 	} finally {
 		if (timer) clearTimeout(timer);
 	}
@@ -159,6 +167,35 @@ export interface QueuedSubmission extends FormPayload {
 export const PENDING_QUEUE_EVENT = "convrtr:pending-queue-changed";
 /** Bound on stored items; text payloads only, so this is far below quota. */
 const MAX_QUEUED = 100;
+/**
+ * How long a direct send owns the item it saved before sending. Must exceed
+ * the worst case of one delivery attempt (intake 15 s + form service 4 s), so
+ * a flush in another tab never sends the same item concurrently.
+ */
+export const SEND_OWNERSHIP_MS = 30_000;
+/**
+ * Automatic tickets retried per flush. The intake allows 10 sends per minute
+ * per IP; a backlog of silent reports replayed on page load must leave room
+ * for whatever the visitor writes themselves. The rest wait for later loads.
+ */
+const MAX_SILENT_PER_FLUSH = 4;
+
+/**
+ * Identifies one submission across every delivery attempt. The intake turns
+ * `submissionId` into a Resend idempotency key, and stamps the email with
+ * `submittedAt` instead of the arrival time, so a retry of a message that did
+ * land (say, the response was lost to a timeout) is not delivered twice.
+ */
+export interface DeliveryMeta {
+	submissionId?: string;
+	submittedAt?: string;
+	/** Set only on retries from the queue; labels the fallback email QUEUED. */
+	queuedAt?: string;
+}
+
+function newSubmissionId(): string {
+	return `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
 
 /**
  * Builds the fallback form-service body from what the visitor actually
@@ -221,10 +258,10 @@ async function deliverToFormService(
  */
 export async function deliverToMaintainer(
 	payload: FormPayload,
-	queuedAt?: string,
+	meta: DeliveryMeta = {},
 ): Promise<boolean> {
-	if (await postToResendIntake(payload)) return true;
-	return deliverToFormService(payload, queuedAt);
+	if (await postToResendIntake(payload, meta)) return true;
+	return deliverToFormService(payload, meta.queuedAt);
 }
 
 /**
@@ -252,7 +289,17 @@ export async function dispatchFormSubmission(
 		};
 	}
 
-	if (await deliverToMaintainer(payload)) {
+	// Outbox: save before sending, so closing the tab while the request is
+	// in flight cannot lose the message. The send owns the saved copy until
+	// it settles; flushes in other tabs leave it alone meanwhile.
+	const saved = enqueueSubmission(payload, { sendingForMs: SEND_OWNERSHIP_MS });
+	const delivered = await deliverToMaintainer(payload, {
+		submissionId: saved?.queueId ?? newSubmissionId(),
+		submittedAt: saved?.queuedAt ?? new Date().toISOString(),
+	});
+
+	if (delivered) {
+		if (saved) removeQueuedSubmission(saved.queueId);
 		return {
 			success: true,
 			mode: "online_transmitted",
@@ -264,7 +311,9 @@ export async function dispatchFormSubmission(
 		};
 	}
 
-	const queued = enqueueSubmission(payload) !== null;
+	// Hand the saved copy to the retry queue right away.
+	if (saved) releaseQueuedSubmission(saved.queueId);
+	const queued = saved !== null;
 	return {
 		success: false,
 		mode: "failed",
@@ -340,7 +389,7 @@ export function enqueueSubmission(
 	if (typeof window === "undefined") return null;
 	const item: QueuedSubmission = {
 		...payload,
-		queueId: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+		queueId: newSubmissionId(),
 		queuedAt: new Date().toISOString(),
 		...(options.silent ? { silent: true } : {}),
 		...(options.sendingForMs
@@ -374,19 +423,42 @@ export function removeQueuedSubmission(queueId: string): void {
 	if (remaining.length !== list.length) writeQueue(remaining);
 }
 
+/** Ends a direct send's ownership so the next flush retries the item. */
+export function releaseQueuedSubmission(queueId: string): void {
+	const list = readQueue();
+	let changed = false;
+	const next = list.map((q) => {
+		if (q.queueId !== queueId || q.sendingUntil === undefined) return q;
+		changed = true;
+		const { sendingUntil: _sendingUntil, ...rest } = q;
+		return rest;
+	});
+	if (changed) writeQueue(next);
+}
+
+function isBeingSent(item: QueuedSubmission, now = Date.now()): boolean {
+	return item.sendingUntil !== undefined && item.sendingUntil > now;
+}
+
 export function getPendingQueue(): QueuedSubmission[] {
 	return readQueue();
 }
 
-/** Items the visitor wrote themselves (excludes silent automatic tickets). */
+/**
+ * Items the visitor wrote themselves that are waiting for a retry. Excludes
+ * silent automatic tickets and anything a send is delivering right now.
+ */
 export function getVisiblePendingCount(): number {
-	return readQueue().filter((q) => !q.silent).length;
+	const now = Date.now();
+	return readQueue().filter((q) => !q.silent && !isBeingSent(q, now)).length;
 }
 
 export interface FlushResult {
 	flushedCount: number;
 	/** Items still waiting after this flush (including any added meanwhile). */
 	failedCount: number;
+	/** Another tab holds the flush; this call sent nothing and failed nothing. */
+	busy?: boolean;
 }
 
 let flushInFlight: Promise<FlushResult> | null = null;
@@ -417,7 +489,7 @@ async function runFlushWithLock(): Promise<FlushResult> {
 			async (lock) =>
 				lock
 					? runFlush()
-					: { flushedCount: 0, failedCount: readQueue().length },
+					: { flushedCount: 0, failedCount: readQueue().length, busy: true },
 		);
 	}
 	return runFlush();
@@ -434,9 +506,14 @@ async function runFlush(): Promise<FlushResult> {
 
 	const delivered = new Set<string>();
 	const now = Date.now();
+	let silentAttempts = 0;
 	for (const item of snapshot) {
 		// A direct send currently owns this item; leave it to that send.
-		if (item.sendingUntil && item.sendingUntil > now) continue;
+		if (isBeingSent(item, now)) continue;
+		if (item.silent) {
+			if (silentAttempts >= MAX_SILENT_PER_FLUSH) continue;
+			silentAttempts += 1;
+		}
 		const {
 			queueId,
 			queuedAt,
@@ -444,7 +521,13 @@ async function runFlush(): Promise<FlushResult> {
 			sendingUntil: _sendingUntil,
 			...payload
 		} = item;
-		if (await deliverToMaintainer(payload, queuedAt)) {
+		if (
+			await deliverToMaintainer(payload, {
+				submissionId: queueId,
+				submittedAt: queuedAt,
+				queuedAt,
+			})
+		) {
 			delivered.add(queueId);
 		}
 	}
@@ -464,7 +547,10 @@ async function runFlush(): Promise<FlushResult> {
  * 503 when the mail service is unconfigured, timeout, offline) falls through
  * so the caller can try the form service / local queue. Never throws.
  */
-async function postToResendIntake(payload: FormPayload): Promise<boolean> {
+async function postToResendIntake(
+	payload: FormPayload,
+	meta: DeliveryMeta,
+): Promise<boolean> {
 	try {
 		if (typeof fetch === "undefined") return false;
 		const res = await postWithTimeout(
@@ -485,9 +571,15 @@ async function postToResendIntake(payload: FormPayload): Promise<boolean> {
 					rating: payload.rating,
 					recentError: payload.recentError,
 					diagnosticReportMarkdown: payload.diagnosticReportMarkdown,
+					submissionId: meta.submissionId,
+					submittedAt: meta.submittedAt,
 				}),
 			},
-			8000,
+			// The handler answers only after Resend accepted the maintainer
+			// email and the sender's receipt; a cold start plus two API calls
+			// can pass 8 s. Giving up early made a delivered message look
+			// failed, so it was sent again through the fallback.
+			15_000,
 		);
 		if (!res.ok) return false;
 		// The handler answers `{ ok: true }` only after Resend accepted the

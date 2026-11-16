@@ -36,7 +36,7 @@ describe("Scenarist SCC Parser & Converter", () => {
 		expect(cues[0]?.startSec).toBeCloseTo(1.0, 1);
 		expect(cues[0]?.endSec).toBeCloseTo(4.5, 1);
 
-		expect(cues[1]?.text).toContain("♪");
+		expect(cues[1]?.text).toContain("\u266A");
 		expect(cues[1]?.text).toContain("Singing");
 	});
 
@@ -47,7 +47,7 @@ describe("Scenarist SCC Parser & Converter", () => {
 		expect(srt).toContain("1\n00:00:01,");
 		expect(srt).toContain("Hello World!");
 		expect(srt).toContain("2\n00:00:05,");
-		expect(srt).toContain("♪");
+		expect(srt).toContain("\u266A");
 	});
 
 	it("formats standard WebVTT (.vtt) text", () => {
