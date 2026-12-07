@@ -1,7 +1,7 @@
 import { outputFilename, readFile } from "@/core/io";
 import type { ParamValue } from "@/core/quality";
 import { JobError, runJob } from "./client";
-import { resolveConcurrency, runPool } from "./pool";
+import { readDeviceMemoryGb, resolveConcurrency, runPool } from "./pool";
 import type { ErrorCode } from "./protocol";
 
 export type BatchItem = { id: string; file: File };
@@ -138,6 +138,8 @@ export async function runBatch(
 		config.concurrency ??
 		resolveConcurrency(
 			config.hardwareConcurrency ?? defaultHardwareConcurrency(),
+			undefined,
+			readDeviceMemoryGb(),
 		);
 
 	const tasks = items.map((item) => async (): Promise<BatchOutcome> => {

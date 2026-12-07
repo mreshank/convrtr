@@ -16,6 +16,10 @@ export const amrToWav: Tool = {
 	},
 	output: { ext: "wav", mime: "audio/wav" },
 	engines: ["extract:amr-to-wav"],
+	// No browser can decode AMR, so genuine AMR goes through ffmpeg.wasm's
+	// reference decoders and the UI asks before that download. WeChat/QQ
+	// Silk voice notes saved as .amr are decoded without it.
+	heavyDownloadMb: 31,
 	quality: {
 		losslessAvailable: true,
 		defaultPreset: "voice",
@@ -24,14 +28,14 @@ export const amrToWav: Tool = {
 				id: "voice",
 				label: "Standard 8kHz Speech WAV",
 				explanation:
-					"Decodes cellular Adaptive Multi-Rate speech frames into native 8kHz 16-bit linear PCM audio.",
+					"Decodes the speech into 8kHz 16-bit mono WAV, the rate AMR-NB is recorded at. AMR-WB voice is resampled to 8kHz.",
 				params: { sampleRate: 8000, stereo: false },
 			},
 			{
 				id: "enhanced",
 				label: "Resampled 44.1kHz Stereo WAV",
 				explanation:
-					"Interpolates speech samples to standard 44.1kHz stereo audio for maximum compatibility with desktop video and audio editors.",
+					"Decodes the speech and resamples it to 44.1kHz with the voice copied to both channels, for editors that expect CD-rate stereo. It adds no detail the recording did not have.",
 				params: { sampleRate: 44100, stereo: true },
 			},
 		],
@@ -40,7 +44,7 @@ export const amrToWav: Tool = {
 				control: "stepper",
 				key: "sampleRate",
 				label: "Output Sample Rate (Hz)",
-				group: "Synthesis",
+				group: "Output",
 				min: 8000,
 				max: 48000,
 				step: 1000,
@@ -60,7 +64,7 @@ export const amrToWav: Tool = {
 			"AMR to WAV — Convert Adaptive Multi-Rate (.amr) to WAV Online | convrtr",
 		h1: "Convert Adaptive Multi-Rate (.amr) to WAV",
 		intent:
-			"Decode and convert mobile voice recordings and MMS audio files (.amr) into standard 16-bit linear PCM WAV audio directly in your browser. Pure offline execution with zero server uploads.",
+			"Convert phone voice recordings and MMS audio (.amr) to WAV in your browser. AMR is decoded with ffmpeg's reference AMR decoders, downloaded once to your device; the recording itself is never uploaded.",
 		faq: [
 			{
 				q: "What is an AMR (.amr) audio file?",
@@ -68,11 +72,15 @@ export const amrToWav: Tool = {
 			},
 			{
 				q: "Can convrtr convert both AMR-NB and AMR-WB?",
-				a: "Yes. convrtr automatically detects the magic header (#!AMR\\n for narrowband 8kHz and #!AMR-WB\\n for wideband 16kHz), unpacks the speech mode frames, and synthesizes 16-bit linear PCM WAV audio.",
+				a: "Yes. convrtr reads the #!AMR (narrowband, 8kHz) or #!AMR-WB (wideband, 16kHz) header, accepts streams saved without it, and also reads AMR inside 3GP and MP4 recordings. The audio is decoded with ffmpeg's AMR-NB and AMR-WB decoders, implementations of the 3GPP reference algorithms.",
+			},
+			{
+				q: "Can it convert WeChat voice messages saved as .amr?",
+				a: "Yes. WeChat and QQ save voice messages with an .amr extension, but the audio inside is Silk v3 rather than AMR. convrtr detects the Silk header and decodes those files with its Silk decoder instead of rejecting them.",
 			},
 			{
 				q: "Are my personal voicemails and voice recordings private?",
-				a: "Completely private. All AMR frame parsing, LPC speech synthesis, and WAV encoding run locally in your browser sandbox. No audio data is ever transmitted over the network.",
+				a: "Yes. Decoding runs on your device. The first AMR conversion downloads the ffmpeg decoder (about 31MB) from convrtr, after asking you; the recording is never sent anywhere.",
 			},
 		],
 		related: [

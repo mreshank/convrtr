@@ -19,7 +19,7 @@ export const clipToPng: Tool = {
 				id: "lossless",
 				label: "Lossless",
 				explanation:
-					"Extracts the full-resolution rendered artwork PNG embedded directly inside the Clip Studio Paint database without re-encoding.",
+					"Extracts the rendered canvas preview PNG that Clip Studio Paint stores inside the .clip file, without re-encoding.",
 				params: {},
 			},
 		],
@@ -34,7 +34,7 @@ export const clipToPng: Tool = {
 		faq: [
 			{
 				q: "Can I open .clip files without Clip Studio Paint?",
-				a: "Yes. Clip Studio Paint saves projects as SQLite databases that embed a full-resolution PNG rendering of your canvas. This tool locates that rendered preview and extracts it directly so you can view, print, or share your art anywhere.",
+				a: "Yes. Every .clip file contains a small document database, and Clip Studio Paint stores a flattened PNG rendering of your canvas in it each time you save. This tool opens that database in your browser and extracts the rendered preview so you can view, print, or share your art anywhere.",
 			},
 			{
 				q: "Does this affect the resolution or quality of the drawing?",

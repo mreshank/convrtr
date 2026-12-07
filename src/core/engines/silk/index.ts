@@ -18,7 +18,8 @@ export const silkToWavEngine: Engine = {
 		input: ArrayBuffer,
 		_params: Record<string, ParamValue>,
 		onProgress: (ratio: number, phase: string) => void,
+		onNotice?: (message: string) => void,
 	) {
-		return convertSilkToWav(input, onProgress);
+		return convertSilkToWav(input, onProgress, onNotice);
 	},
 };

@@ -80,6 +80,7 @@ export function createImagePipelineEngine(
 			input: ArrayBuffer,
 			params: Record<string, ParamValue>,
 			onProgress: (ratio: number, phase: string) => void,
+			onNotice?: (message: string) => void,
 		) {
 			const pair = resolve();
 			if (!pair) {
@@ -98,13 +99,24 @@ export function createImagePipelineEngine(
 				image = await transform.apply(image, params);
 			}
 
+			// Bound here so a target-size search, which only knows the plain
+			// `encode(image, params)` shape, still passes an encoder's notices on.
+			const { encoder: inner } = pair;
+			const encoder: ImageEncoder = {
+				id: inner.id,
+				mime: inner.mime,
+				probe: () => inner.probe(),
+				encode: (pixels, encodeParams) =>
+					inner.encode(pixels, encodeParams, onNotice),
+			};
+
 			const targetBytes = Number(params.targetBytes ?? 0);
 			if (targetBytes > 0) {
 				// Each attempt is a full encode, so report them individually —
 				// a target-size search on a large photo takes visibly longer
 				// than a single encode and silence would look like a hang.
 				const result = await encodeToTargetSize(
-					pair.encoder,
+					encoder,
 					image,
 					params,
 					targetBytes,
@@ -121,7 +133,7 @@ export function createImagePipelineEngine(
 			}
 
 			onProgress(0.6, "ENCODE");
-			const encoded = await pair.encoder.encode(image, params);
+			const encoded = await encoder.encode(image, params);
 			onProgress(1, "ENCODE");
 			return encoded;
 		},

@@ -22,7 +22,11 @@ import {
 } from "@/core/io/session-store";
 import { type ZipEntry, zipOutputs } from "@/core/io/zip";
 import { JobError, runJob, runManyJob } from "@/core/pipeline/client";
-import { resolveConcurrency, runPool } from "@/core/pipeline/pool";
+import {
+	readDeviceMemoryGb,
+	resolveConcurrency,
+	runPool,
+} from "@/core/pipeline/pool";
 import type { ErrorCode } from "@/core/pipeline/protocol";
 import { initialQuality, type QualityState } from "@/core/quality";
 import {
@@ -1365,6 +1369,8 @@ export function MasterConverterClient({
 			typeof navigator !== "undefined"
 				? navigator.hardwareConcurrency
 				: undefined,
+			undefined,
+			readDeviceMemoryGb(),
 		);
 
 		const tasks = toConvert.map((item) => async () => {

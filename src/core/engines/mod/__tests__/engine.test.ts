@@ -39,21 +39,21 @@ function createMockMod(): Uint8Array {
 
 	// Pattern 0 data starts at 1084
 	// Row 0, Channel 0: Play instrument 1, Period 428 (C-2), Effect C (Set Volume) 64
-	// Byte 0: sampleHigh (0x10) | periodHigh (0x01) = 0x11
-	buf[1084] = 0x11;
+	// Byte 0: sampleHigh (0x00) | periodHigh (0x01) = 0x01
+	buf[1084] = 0x01;
 	// Byte 1: periodLow = 0xAC (428 = 0x01AC)
 	buf[1085] = 0xac;
-	// Byte 2: sampleLow (0x00) | effect (0x0C) = 0x0C
-	buf[1086] = 0x0c;
+	// Byte 2: sampleLow (0x10) | effect (0x0C) = 0x1C
+	buf[1086] = 0x1c;
 	// Byte 3: effectParam = 64 (0x40)
 	buf[1087] = 0x40;
 
 	// Row 1, Channel 1: Play instrument 1, Period 320 (E-2), Effect F (Set Speed) 3
 	const row1Offset = 1084 + 16; // Row 1 is 16 bytes later
 	// Channel 1 is 4 bytes inside row 1
-	buf[row1Offset + 4] = 0x11;
+	buf[row1Offset + 4] = 0x01;
 	buf[row1Offset + 5] = 0x40; // Period 320 = 0x0140
-	buf[row1Offset + 6] = 0x0f; // Effect F
+	buf[row1Offset + 6] = 0x1f; // Sample low nibble 1, effect F
 	buf[row1Offset + 7] = 0x03; // Speed = 3 ticks
 
 	// Sample 1 PCM data starts at 1084 + 1024 = 2108
@@ -125,8 +125,13 @@ describe("Amiga ProTracker MOD Engine", () => {
 		expect(result.durationSeconds).toBeLessThanOrEqual(1.1);
 	});
 
-	it("throws on truncated or invalid MOD file", () => {
+	it("rejects a file too small to be a module as UNSUPPORTED_INPUT", () => {
 		const tiny = new Uint8Array(100);
-		expect(() => parseMod(tiny)).toThrow(/Invalid MOD file/);
+		expect(() => parseMod(tiny)).toThrow(
+			expect.objectContaining({
+				name: "InputError",
+				code: "UNSUPPORTED_INPUT",
+			}),
+		);
 	});
 });

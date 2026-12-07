@@ -1,3 +1,8 @@
+import { InputError } from "@/core/pipeline/input-error";
+
+const NOT_A_TELEGRAM_EXPORT =
+	"No chats found. This file is not a Telegram Desktop chat export. In Telegram Desktop, open Settings, Advanced, Export Telegram data, choose the JSON format, and load the result.json file it writes.";
+
 interface TelegramTextPart {
 	type?: string;
 	text?: string;
@@ -66,14 +71,24 @@ export function parseTelegramChat(fileBytes: Uint8Array): TelegramSection[] {
 	try {
 		doc = JSON.parse(raw) as unknown;
 	} catch {
-		throw new Error("Invalid Telegram export: file is not valid JSON.");
+		// A Telegram export cut off mid-download still opens with its own keys;
+		// anything else was never a Telegram export.
+		const head = raw.slice(0, 4096);
+		if (
+			head.trimStart().startsWith("{") &&
+			/"(messages|chats|personal_information)"\s*:/.test(head)
+		) {
+			throw new InputError(
+				"CORRUPT_INPUT",
+				"This Telegram export is damaged or incomplete. The JSON stops partway through, so export the chat again from Telegram Desktop.",
+			);
+		}
+		throw new InputError("UNSUPPORTED_INPUT", NOT_A_TELEGRAM_EXPORT);
 	}
 
 	const chats = extractChats(doc);
 	if (chats.length === 0) {
-		throw new Error(
-			"No chats found: expected a Telegram Desktop export with a `messages` array (single chat) or `chats.list` (full result.json).",
-		);
+		throw new InputError("UNSUPPORTED_INPUT", NOT_A_TELEGRAM_EXPORT);
 	}
 
 	return chats.map((chat) => {

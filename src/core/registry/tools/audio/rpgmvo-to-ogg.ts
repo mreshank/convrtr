@@ -19,7 +19,7 @@ export const rpgmvoToOgg: Tool = {
 				id: "lossless",
 				label: "Lossless",
 				explanation:
-					"Reverses the 16-byte XOR obfuscation using your project key. Output is bit-identical to the original unencrypted OGG Vorbis audio track.",
+					"Restores the 16 obfuscated header bytes from the Ogg page structure and checks them against the page checksum, so no project key is needed. Output is bit-identical to the original unencrypted OGG Vorbis audio track.",
 				params: {},
 			},
 		],
@@ -32,8 +32,8 @@ export const rpgmvoToOgg: Tool = {
 			"Decrypt encrypted .rpgmvo background music (BGM) and sound effects from RPG Maker MV and MZ games back to standard OGG audio. 100% private in-browser decryption with zero uploads.",
 		faq: [
 			{
-				q: "Where do I find the encryption key for .rpgmvo audio?",
-				a: "The 16-byte encryption key is stored in your game's data/System.json file under the 'encryptionKey' field. If you don't have System.json, you can also decrypt any .rpgmvp image from the same game with convrtr first — convrtr automatically deduces the key from image headers.",
+				q: "Do I need the game's encryption key for .rpgmvo audio?",
+				a: "No. RPG Maker only scrambles the first 16 bytes of each OGG file, and every Ogg stream starts with the same fixed fields plus a serial number that is repeated unscrambled later in the file. convrtr rebuilds those bytes and verifies them against the page checksum, so the key from data/System.json is not needed.",
 			},
 			{
 				q: "Does this affect sound quality?",

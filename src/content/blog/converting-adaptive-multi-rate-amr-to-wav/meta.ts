@@ -5,7 +5,7 @@ export const meta: BlogPostMeta = {
 	title:
 		"Converting AMR to WAV: Decoding 3GPP Mobile Speech Audio in the Browser",
 	description:
-		"Learn how Adaptive Multi-Rate (AMR-NB and AMR-WB) speech codecs compress voice with ACELP and how convrtr synthesizes them into 16-bit linear PCM WAV without server uploads.",
+		"Learn how Adaptive Multi-Rate (AMR-NB and AMR-WB) speech codecs compress voice with ACELP and how convrtr decodes them into 16-bit linear PCM WAV on your device, without server uploads.",
 	publishedAt: "2026-09-15",
 	tags: ["audio", "amr", "wav", "telephony", "3gpp", "mobile", "voice"],
 	relatedTools: [

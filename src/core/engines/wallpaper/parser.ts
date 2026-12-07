@@ -1,19 +1,26 @@
-/**
- * Wallpaper Engine package (.pkg) archive parser and asset extractor.
- *
- * Wallpaper Engine packages on Steam store live wallpapers as .pkg files.
- * Header format:
- * - Bytes 0..7 (8 bytes): "PKGV0001" or "PKGV0002"
- * - 4 bytes uint32 LE: entry count
- * - Array of file entries:
- *   - 4 bytes uint32 LE: filename length
- *   - N bytes: filename (UTF-8)
- *   - 4 bytes uint32 LE: offset (or 8 bytes for PKGV0002)
- *   - 4 bytes uint32 LE: length (or 8 bytes for PKGV0002)
- */
+import { InputError } from "@/core/pipeline/input-error";
 
-const PKGV0001 = "PKGV0001";
-const PKGV0002 = "PKGV0002";
+/**
+ * Wallpaper Engine package (.pkg) reader.
+ *
+ * Layout, as read by RePKG's PackageReader (all integers little-endian
+ * int32, strings length-prefixed with no terminator):
+ *
+ *   magic_len u32 | magic ("PKGV0001", "PKGV0019", ...)
+ *   entry_count u32
+ *   entry_count x { name_len u32 | name | offset u32 | size u32 }
+ *   file data
+ *
+ * Entry offsets are relative to the end of that header, not to the start of
+ * the file. The layout has not changed across package versions; only the
+ * number in the magic moves.
+ *
+ * The first version of this parser read the magic as eight bare bytes at
+ * offset 0. Those bytes are actually the length prefix `08 00 00 00`
+ * followed by "PKGV", which is why the failure reports said "got PKGV"
+ * (with four invisible control characters in front): every real package
+ * was rejected, whatever its version.
+ */
 
 export interface PkgFileEntry {
 	name: string;
@@ -21,90 +28,100 @@ export interface PkgFileEntry {
 	size: number;
 }
 
+const MAGIC = /^PKGV\d{4}$/;
+/** RePKG caps the magic at 32 bytes and entry names at 255. */
+const MAX_MAGIC = 32;
+const MAX_NAME = 255;
+
+const notPkg = () =>
+	new InputError(
+		"UNSUPPORTED_INPUT",
+		"This file is not a Wallpaper Engine package. A Wallpaper Engine .pkg starts with a PKGV header.",
+	);
+
+const truncated = () =>
+	new InputError(
+		"CORRUPT_INPUT",
+		"This Wallpaper Engine package ends in the middle of its file list. It is probably damaged or was not fully downloaded.",
+	);
+
 export function parsePkgEntries(input: ArrayBuffer): {
+	version: string;
 	entries: PkgFileEntry[];
 	bytes: Uint8Array;
 } {
 	const bytes = new Uint8Array(input);
-	if (bytes.length < 16) {
-		throw new Error(
-			"parsePkgEntries: File is truncated or too small to be a valid Wallpaper Engine package",
-		);
-	}
-
-	const magic = new TextDecoder().decode(bytes.subarray(0, 8));
-	if (magic !== PKGV0001 && magic !== PKGV0002) {
-		throw new Error(
-			`parsePkgEntries: Not a valid Wallpaper Engine package (expected PKGV0001/PKGV0002, got ${magic})`,
-		);
-	}
-
-	const isV2 = magic === PKGV0002;
 	const view = new DataView(input);
-	let cursor = 8;
+	const latin1 = (start: number, length: number) =>
+		String.fromCharCode(...bytes.subarray(start, start + length));
 
+	if (bytes.length < 8) throw notPkg();
+	const magicLength = view.getUint32(0, true);
+	if (magicLength === 0 || magicLength > MAX_MAGIC) throw notPkg();
+	if (4 + magicLength + 4 > bytes.length) throw notPkg();
+	const version = latin1(4, magicLength);
+	if (!MAGIC.test(version)) throw notPkg();
+
+	let cursor = 4 + magicLength;
 	const entryCount = view.getUint32(cursor, true);
 	cursor += 4;
+	// Smallest entry: empty name, offset, size.
+	if (entryCount * 12 > bytes.length - cursor) throw truncated();
 
-	const entries: PkgFileEntry[] = [];
+	const decoder = new TextDecoder();
+	const raw: PkgFileEntry[] = [];
 	for (let i = 0; i < entryCount; i++) {
-		if (cursor + 4 > bytes.length) break;
-
-		const nameLen = view.getUint32(cursor, true);
+		if (cursor + 4 > bytes.length) throw truncated();
+		const nameLength = view.getUint32(cursor, true);
 		cursor += 4;
-
-		if (cursor + nameLen > bytes.length) break;
-		const name = new TextDecoder().decode(
-			bytes.subarray(cursor, cursor + nameLen),
-		);
-		cursor += nameLen;
-
-		let offset: number;
-		let size: number;
-
-		if (isV2) {
-			if (cursor + 16 > bytes.length) break;
-			offset = Number(view.getBigUint64(cursor, true));
-			cursor += 8;
-			size = Number(view.getBigUint64(cursor, true));
-			cursor += 8;
-		} else {
-			if (cursor + 8 > bytes.length) break;
-			offset = view.getUint32(cursor, true);
-			cursor += 4;
-			size = view.getUint32(cursor, true);
-			cursor += 4;
+		if (nameLength > MAX_NAME * 4) {
+			throw new InputError(
+				"CORRUPT_INPUT",
+				"This Wallpaper Engine package's file list is damaged.",
+			);
 		}
-
-		entries.push({ name, offset, size });
+		if (cursor + nameLength + 8 > bytes.length) throw truncated();
+		const name = decoder.decode(bytes.subarray(cursor, cursor + nameLength));
+		cursor += nameLength;
+		const offset = view.getUint32(cursor, true);
+		const size = view.getUint32(cursor + 4, true);
+		cursor += 8;
+		raw.push({ name, offset, size });
 	}
 
-	return { entries, bytes };
+	// Offsets count from the end of the header just read.
+	const dataStart = cursor;
+	const entries = raw.map((entry) => ({
+		...entry,
+		offset: dataStart + entry.offset,
+	}));
+	return { version, entries, bytes };
 }
 
 /**
- * Extracts the primary MP4 video from a Wallpaper Engine package.
+ * Extracts the MP4 video from a Wallpaper Engine package. If a package holds
+ * more than one, the largest is taken as the main video.
  */
 export function extractPkgVideo(input: ArrayBuffer): ArrayBuffer {
 	const { entries, bytes } = parsePkgEntries(input);
 
-	// Priority: filename ending in .mp4
-	const videoEntry = entries.find((e) => e.name.toLowerCase().endsWith(".mp4"));
-	if (!videoEntry) {
-		throw new Error(
-			"extractPkgVideo: No MP4 video stream found in this Wallpaper Engine package. This wallpaper may be a web scene or 3D asset rather than a video.",
+	const videos = entries
+		.filter((e) => e.name.toLowerCase().endsWith(".mp4"))
+		.sort((a, b) => b.size - a.size);
+	const video = videos[0];
+	if (!video) {
+		throw new InputError(
+			"UNSUPPORTED_INPUT",
+			"This Wallpaper Engine package contains no MP4 video. It is probably a scene or web wallpaper, which is built from images, models and scripts rather than a video.",
 		);
 	}
 
-	if (videoEntry.offset + videoEntry.size > bytes.length) {
-		throw new Error("extractPkgVideo: Video entry exceeds file boundary");
+	if (video.offset + video.size > bytes.length) {
+		throw new InputError(
+			"CORRUPT_INPUT",
+			"The video in this Wallpaper Engine package runs past the end of the file. The package was probably not fully downloaded.",
+		);
 	}
 
-	const slice = bytes.subarray(
-		videoEntry.offset,
-		videoEntry.offset + videoEntry.size,
-	);
-	const copy = new Uint8Array(slice.byteLength);
-	copy.set(slice);
-	return copy.buffer;
+	return input.slice(video.offset, video.offset + video.size);
 }

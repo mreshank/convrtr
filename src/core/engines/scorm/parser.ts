@@ -1,4 +1,5 @@
 import { unzipSync, zipSync } from "fflate";
+import { InputError } from "@/core/pipeline/input-error";
 
 export type ScormMetadata = {
 	title: string;
@@ -49,6 +50,48 @@ const MEDIA_EXTS = new Set([
 	"srt",
 ]);
 
+function extensionOf(path: string): string {
+	const file = path.slice(path.lastIndexOf("/") + 1);
+	const dot = file.lastIndexOf(".");
+	return dot === -1 ? "" : file.slice(dot + 1).toLowerCase();
+}
+
+interface ZipMember {
+	name: string;
+	compression: number;
+}
+
+/**
+ * Lists a ZIP's members from its central directory without inflating any.
+ * Throws `UNSUPPORTED_INPUT` for something that is not a ZIP at all and
+ * `CORRUPT_INPUT` for a ZIP whose directory is damaged.
+ */
+function listZip(bytes: Uint8Array): ZipMember[] {
+	const members: ZipMember[] = [];
+	try {
+		unzipSync(bytes, {
+			filter: (file) => {
+				if (!file.name.endsWith("/")) {
+					members.push({ name: file.name, compression: file.compression });
+				}
+				return false;
+			},
+		});
+	} catch {
+		const looksLikeZip = bytes[0] === 0x50 && bytes[1] === 0x4b;
+		throw looksLikeZip
+			? new InputError(
+					"CORRUPT_INPUT",
+					"This ZIP archive is damaged or incomplete and could not be opened.",
+				)
+			: new InputError(
+					"UNSUPPORTED_INPUT",
+					"This file is not a ZIP archive. SCORM and e-learning course packages are ZIP files that contain an imsmanifest.xml file.",
+				);
+	}
+	return members;
+}
+
 /**
  * Unpacks SCORM / Articulate / Captivate course package and isolates
  * all videos, audio voiceovers, PDFs, and artwork into a structured ZIP.
@@ -56,21 +99,20 @@ const MEDIA_EXTS = new Set([
 export function extractScormToZip(
 	input: ArrayBuffer,
 	onProgress?: (ratio: number, phase: string) => void,
+	onNotice?: (message: string) => void,
 ): ArrayBuffer {
 	onProgress?.(0.1, "UNZIP");
+	const bytes = new Uint8Array(input);
 
-	let entries: Record<string, Uint8Array>;
-	try {
-		entries = unzipSync(new Uint8Array(input));
-	} catch {
-		throw new Error(
-			"extractScorm: Invalid or corrupted ZIP archive in SCORM package",
-		);
-	}
-
-	const fileNames = Object.keys(entries);
+	// Read only the central directory first, so an unrelated 70 MB archive is
+	// turned away before a single member is inflated.
+	const listing = listZip(bytes);
+	const fileNames = listing.map((m) => m.name);
 	if (fileNames.length === 0) {
-		throw new Error("extractScorm: Archive is empty");
+		throw new InputError(
+			"UNSUPPORTED_INPUT",
+			"This ZIP archive is empty. The tool expects a SCORM or e-learning course package.",
+		);
 	}
 
 	// Verify SCORM or e-learning signature
@@ -80,13 +122,40 @@ export function extractScormToZip(
 	const hasStoryline = fileNames.some(
 		(k) => k.includes("story_content") || k.includes("scormcontent"),
 	);
-	const hasCaptivate = fileNames.some(
-		(k) => k.includes("dr/") || k.includes("ar/"),
-	);
+	// Captivate's HTML5 output keeps assets in top-level `ar/` (audio) and
+	// `dr/` (images) folders. Match whole path segments: a substring test
+	// accepted any archive with a folder like `sidebar/` or `calendar/`.
+	const hasCaptivate = fileNames.some((k) => /(^|\/)(dr|ar)\//.test(k));
 
 	if (!manifestKey && !hasStoryline && !hasCaptivate) {
-		throw new Error(
-			"extractScorm: No SCORM manifest (imsmanifest.xml) or e-learning package structure found",
+		throw new InputError(
+			"UNSUPPORTED_INPUT",
+			"This ZIP is not a SCORM or e-learning course package. The tool expects a course export with an imsmanifest.xml file (SCORM 1.2 or 2004), or the story_content or scormcontent folders that Articulate Storyline and Rise produce.",
+		);
+	}
+
+	// Inflate only what is used: the manifest and media members. Members
+	// packed with a method other than Stored or Deflate cannot be inflated
+	// in the browser, so they are counted and reported rather than thrown on.
+	const unreadable: string[] = [];
+	const wanted = new Set<string>();
+	for (const member of listing) {
+		const isManifest = member.name === manifestKey;
+		if (!isManifest && !MEDIA_EXTS.has(extensionOf(member.name))) continue;
+		if (member.compression !== 0 && member.compression !== 8) {
+			unreadable.push(member.name);
+			continue;
+		}
+		wanted.add(member.name);
+	}
+
+	let entries: Record<string, Uint8Array>;
+	try {
+		entries = unzipSync(bytes, { filter: (file) => wanted.has(file.name) });
+	} catch {
+		throw new InputError(
+			"CORRUPT_INPUT",
+			"This course package ZIP is damaged. Some of its files could not be unpacked.",
 		);
 	}
 
@@ -116,11 +185,8 @@ export function extractScormToZip(
 	// Used to prevent filename collision in flat categorized directories
 	const seenNames = new Set<string>();
 
-	for (const path of fileNames) {
-		const dotIdx = path.lastIndexOf(".");
-		if (dotIdx === -1) continue;
-		const ext = path.slice(dotIdx + 1).toLowerCase();
-
+	for (const path of Object.keys(entries)) {
+		const ext = extensionOf(path);
 		if (!MEDIA_EXTS.has(ext)) continue;
 
 		const fileData = entries[path];
@@ -164,6 +230,12 @@ export function extractScormToZip(
 		}
 		seenNames.add(targetName);
 		zipOutput[targetName] = fileData;
+	}
+
+	if (unreadable.length > 0) {
+		onNotice?.(
+			`${unreadable.length} media files in this package use a ZIP compression method browsers cannot unpack and were left out.`,
+		);
 	}
 
 	const totalMedia = videoCount + audioCount + imageCount + docCount;

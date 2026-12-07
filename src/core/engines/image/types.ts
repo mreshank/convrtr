@@ -28,9 +28,15 @@ export interface ImageEncoder {
 	mime: string;
 	/** Whether this device/runtime can execute the encoder. */
 	probe(): Promise<boolean>;
+	/**
+	 * `onNotice` is for an encoder that had to depart from what was asked
+	 * (a fallback after a failure, say) and must tell the person so. It is
+	 * optional on both sides: most encoders never call it.
+	 */
 	encode(
 		image: ImageData,
 		params: Record<string, ParamValue>,
+		onNotice?: (message: string) => void,
 	): Promise<ArrayBuffer>;
 }
 

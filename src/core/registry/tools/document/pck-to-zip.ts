@@ -11,6 +11,10 @@ export const pckToZip: Tool = {
 	},
 	output: { ext: "zip", mime: "application/zip" },
 	engines: ["extract:pck-to-zip"],
+	// Game packs run to several gigabytes; the engine reads only the directory
+	// up front and copies files through in slices. Kept in step with the
+	// engine by `streamable-parity`.
+	streamable: true,
 	quality: {
 		losslessAvailable: true,
 		defaultPreset: "lossless",
@@ -34,7 +38,7 @@ export const pckToZip: Tool = {
 		faq: [
 			{
 				q: "Does this support both Godot 3 and Godot 4 .pck files?",
-				a: "Yes. The extractor automatically inspects the GDPC format header and unpacks both Godot 3 (v1) and Godot 4 (v2) package architectures.",
+				a: "Yes. The extractor reads the GDPC header and handles Godot 3 (format 1), Godot 4.0 to 4.3 (format 2) and Godot 4.4 and later (format 3). Packs whose file list is encrypted with a game's private key cannot be extracted.",
 			},
 			{
 				q: "Can I extract game music, sprites, and scripts?",

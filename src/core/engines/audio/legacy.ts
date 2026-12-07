@@ -1,7 +1,8 @@
 import type { ParamValue } from "@/core/quality";
 import type { Engine } from "../types";
 
-function coreUrls() {
+/** Where the self-hosted ffmpeg.wasm core lives (copied there at build). */
+export function coreUrls() {
 	const origin = self.location.origin;
 	return {
 		coreURL: `${origin}/ffmpeg/ffmpeg-core.js`,

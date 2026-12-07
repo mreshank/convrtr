@@ -20,8 +20,9 @@ export const solToJsonEngine: Engine = {
 		input: ArrayBuffer,
 		params: Record<string, ParamValue>,
 		onProgress: (ratio: number, phase: string) => void,
+		onNotice?: (message: string) => void,
 	) {
 		const pretty = params.pretty !== false;
-		return convertSolToJson(input, pretty, onProgress);
+		return convertSolToJson(input, pretty, onProgress, onNotice);
 	},
 };

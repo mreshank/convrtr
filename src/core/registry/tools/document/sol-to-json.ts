@@ -48,7 +48,7 @@ export const solToJson: Tool = {
 			},
 			{
 				q: "Which AMF data types are supported?",
-				a: "Numbers (IEEE-754 floats), Booleans, Strings, Objects, ECMA Mixed Arrays, Strict Arrays, Dates, and nested properties are all parsed into standard JSON equivalents.",
+				a: "Both encodings Flash Player writes: AMF0 (ActionScript 1 and 2) and AMF3 (ActionScript 3). Numbers, integers, Booleans, strings, objects, typed objects, mixed and strict arrays, vectors, dictionaries, dates, XML and shared references are all parsed into standard JSON equivalents. Byte arrays become Base64 strings.",
 			},
 			{
 				q: "Are my save files uploaded anywhere?",

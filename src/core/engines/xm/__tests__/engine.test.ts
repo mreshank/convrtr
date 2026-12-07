@@ -161,17 +161,25 @@ describe("FastTracker II XM to WAV Engine", () => {
 		expect(wavView.getUint32(24, true)).toBe(44100); // 44.1 kHz
 	});
 
-	it("throws error for file too small to be an XM module", () => {
-		const tooShort = new Uint8Array(100);
+	it("reports a module cut off inside its header as CORRUPT_INPUT", () => {
+		const tooShort = createMockXmFile().slice(0, 60);
 		expect(() => convertXmToWav(tooShort)).toThrow(
-			"Invalid XM file: File size (100 bytes) is too small",
+			expect.objectContaining({
+				code: "CORRUPT_INPUT",
+				message:
+					"This XM module is truncated. It is only 60 bytes long, which is not enough for its header.",
+			}),
 		);
 	});
 
-	it("throws error for file missing Extended Module signature", () => {
+	it("reports a file missing the Extended Module signature as UNSUPPORTED_INPUT", () => {
 		const invalidSig = new Uint8Array(400);
 		expect(() => convertXmToWav(invalidSig)).toThrow(
-			"Invalid XM file: Missing 'Extended Module: ' signature",
+			expect.objectContaining({
+				code: "UNSUPPORTED_INPUT",
+				message:
+					'This file is not a FastTracker II module. XM modules start with the text "Extended Module:", and this file does not.',
+			}),
 		);
 	});
 

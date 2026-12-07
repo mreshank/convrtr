@@ -1,4 +1,5 @@
 import * as fflate from "fflate";
+import { InputError } from "@/core/pipeline/input-error";
 
 type Position = [number, number];
 type Geometry =
@@ -20,10 +21,13 @@ function dv(bytes: Uint8Array): DataView {
 
 function readShp(bytes: Uint8Array): Geometry[] {
 	const v = dv(bytes);
-	if (bytes.length < 100)
-		throw new Error("Truncated .shp header (need 100 bytes).");
-	if (v.getInt32(0, false) !== 9994) {
-		throw new Error("Not a Shapefile: missing the 9994 file code.");
+	if (bytes.length < 100 || v.getInt32(0, false) !== 9994) {
+		throw new InputError(
+			"CORRUPT_INPUT",
+			bytes.length < 100
+				? "The .shp file in this ZIP is truncated. Its 100-byte header is incomplete."
+				: "The .shp file in this ZIP is damaged. It does not start with the Shapefile file code 9994.",
+		);
 	}
 	const geometries: Geometry[] = [];
 	let off = 100;
@@ -153,6 +157,72 @@ export function readDbf(bytes: Uint8Array): DbfTable {
 	return { fields: fields.map((f) => f.name), rows };
 }
 
+interface ZipMember {
+	name: string;
+	compression: number;
+}
+
+/**
+ * Lists a ZIP's members from its central directory without inflating any.
+ * Throws `UNSUPPORTED_INPUT` for something that is not a ZIP at all and
+ * `CORRUPT_INPUT` for a ZIP whose directory is damaged.
+ */
+function listZip(bytes: Uint8Array): ZipMember[] {
+	const members: ZipMember[] = [];
+	try {
+		fflate.unzipSync(bytes, {
+			filter: (file) => {
+				members.push({ name: file.name, compression: file.compression });
+				return false;
+			},
+		});
+	} catch {
+		const looksLikeZip = bytes[0] === 0x50 && bytes[1] === 0x4b;
+		throw looksLikeZip
+			? new InputError(
+					"CORRUPT_INPUT",
+					"This ZIP archive is damaged or incomplete and could not be opened.",
+				)
+			: new InputError(
+					"UNSUPPORTED_INPUT",
+					"This file is not a ZIP archive. The tool expects a ZIP holding a Shapefile set: a .shp file (geometry), ideally with its .dbf file (attributes).",
+				);
+	}
+	return members;
+}
+
+function baseName(path: string): string {
+	const file = path.slice(path.lastIndexOf("/") + 1);
+	const dot = file.lastIndexOf(".");
+	return (dot >= 0 ? file.slice(0, dot) : file).toLowerCase();
+}
+
+/**
+ * The first real member with this extension, preferring one whose base name
+ * matches (so a ZIP of several layers pairs each .shp with its own .dbf).
+ * macOS resource forks (`__MACOSX/`, `._name.shp`) are never Shapefiles.
+ */
+function findMember(
+	members: ZipMember[],
+	ext: string,
+	preferBase?: string,
+): ZipMember | undefined {
+	const candidates = members.filter((m) => {
+		const lower = m.name.toLowerCase();
+		const file = lower.slice(lower.lastIndexOf("/") + 1);
+		return (
+			lower.endsWith(ext) &&
+			!lower.includes("__macosx") &&
+			!file.startsWith("._")
+		);
+	});
+	return (
+		(preferBase !== undefined
+			? candidates.find((m) => baseName(m.name) === preferBase)
+			: undefined) ?? candidates[0]
+	);
+}
+
 /**
  * Converts a zipped Shapefile set (`.shp` + `.dbf`) into RFC 7946 GeoJSON.
  *
@@ -170,27 +240,41 @@ export function convertShpZipToGeoJson(
 ): ArrayBuffer {
 	onProgress?.(0.1, "UNPACK");
 	const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-	let unzipped: Record<string, Uint8Array>;
-	try {
-		unzipped = fflate.unzipSync(bytes);
-	} catch {
-		throw new Error(
-			"Invalid archive: expected a ZIP holding a .shp + .dbf set.",
+
+	// Read only the central directory first. A 70 MB game archive offered by
+	// mistake is rejected here, before a single member is inflated.
+	const listing = listZip(bytes);
+	const shpEntry = findMember(listing, ".shp");
+	if (!shpEntry) {
+		throw new InputError(
+			"UNSUPPORTED_INPUT",
+			"This ZIP archive does not contain a Shapefile. The tool expects a ZIP holding a .shp file (geometry), ideally with the .dbf file of the same name (attributes).",
 		);
 	}
-	const names = Object.keys(unzipped);
-	const pick = (ext: string): Uint8Array => {
-		const key =
-			names.find(
-				(n) => n.toLowerCase().endsWith(ext) && !n.includes("__MACOSX"),
-			) ?? "";
-		const data = key ? unzipped[key] : undefined;
-		if (!data) throw new Error(`Archive holds no ${ext} file.`);
-		return data;
-	};
+	const dbfEntry = findMember(listing, ".dbf", baseName(shpEntry.name));
+	const wanted = new Set([shpEntry.name, dbfEntry?.name]);
+	for (const entry of [shpEntry, dbfEntry]) {
+		if (entry && entry.compression !== 0 && entry.compression !== 8) {
+			throw new InputError(
+				"UNSUPPORTED_INPUT",
+				`${entry.name} is packed with a ZIP compression method (${entry.compression}) that browsers cannot unpack. Re-create the ZIP with standard Deflate compression and try again.`,
+			);
+		}
+	}
+	let unzipped: Record<string, Uint8Array>;
+	try {
+		unzipped = fflate.unzipSync(bytes, {
+			filter: (file) => wanted.has(file.name),
+		});
+	} catch {
+		throw new InputError(
+			"CORRUPT_INPUT",
+			"This ZIP archive is damaged. Its Shapefile members could not be unpacked.",
+		);
+	}
 
 	onProgress?.(0.3, "READ GEOMETRY");
-	const geometries = readShp(pick(".shp"));
+	const geometries = readShp(unzipped[shpEntry.name] ?? new Uint8Array());
 	if (geometries.length === 0) {
 		throw new Error(
 			"No convertible geometry decoded (null or unsupported shape types).",
@@ -199,8 +283,9 @@ export function convertShpZipToGeoJson(
 
 	onProgress?.(0.55, "READ ATTRIBUTES");
 	let properties: Array<Record<string, string | number | boolean | null>> = [];
+	const dbf = dbfEntry ? unzipped[dbfEntry.name] : undefined;
 	try {
-		properties = readDbf(pick(".dbf")).rows;
+		properties = dbf ? readDbf(dbf).rows : [];
 	} catch {
 		properties = [];
 	}

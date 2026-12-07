@@ -3,8 +3,9 @@ import type { Engine } from "../types";
 import { extractGoodnotesToPdf } from "./parser";
 
 /**
- * Extracts and compiles a GoodNotes (.goodnotes) notebook into a standard PDF document.
- * Merges vector PDF pages sequentially or embeds rendered page artwork with zero loss.
+ * Compiles a GoodNotes (.goodnotes) notebook's imported PDFs and pictures into
+ * one PDF. Handwriting is GoodNotes stroke data and is not rendered; the
+ * engine says so through a notice rather than implying a complete export.
  */
 export const goodnotesToPdfEngine: Engine = {
 	id: "extract:goodnotes-to-pdf",
@@ -17,7 +18,8 @@ export const goodnotesToPdfEngine: Engine = {
 		input: ArrayBuffer,
 		_params: Record<string, ParamValue>,
 		onProgress: (ratio: number, phase: string) => void,
+		onNotice?: (message: string) => void,
 	) {
-		return await extractGoodnotesToPdf(input, onProgress);
+		return await extractGoodnotesToPdf(input, onProgress, onNotice);
 	},
 };

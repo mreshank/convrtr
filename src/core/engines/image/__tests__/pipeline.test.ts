@@ -89,6 +89,44 @@ describe("createImagePipelineEngine", () => {
 		expect(phases.indexOf("DECODE")).toBeLessThan(phases.lastIndexOf("ENCODE"));
 	});
 
+	it("passes an encoder's notices on, including during a target-size search", async () => {
+		// The AVIF encoder's fallback after a failed encode is only honest if
+		// the person hears about it, and before this the pipeline dropped the
+		// engine's notice channel on the floor.
+		const encoder: ImageEncoder = {
+			id: "b",
+			mime: "image/b",
+			probe: async () => true,
+			encode: async (_image, _params, onNotice) => {
+				onNotice?.("encoded differently");
+				return new ArrayBuffer(4);
+			},
+		};
+		const engine = createImagePipelineEngine("a", "b", {
+			decoders: new Map([["a", stubDecoder("a", true)]]),
+			encoders: new Map([["b", encoder]]),
+		});
+
+		const plain: string[] = [];
+		await engine.run(
+			new ArrayBuffer(0),
+			{},
+			() => {},
+			(message) => plain.push(message),
+		);
+		expect(plain).toEqual(["encoded differently"]);
+
+		const searched: string[] = [];
+		await engine.run(
+			new ArrayBuffer(0),
+			{ targetBytes: 1000 },
+			() => {},
+			(message) => searched.push(message),
+		);
+		expect(searched.length).toBeGreaterThan(0);
+		expect(new Set(searched)).toEqual(new Set(["encoded differently"]));
+	});
+
 	it("throws instead of silently no-op'ing when run against a missing pair", async () => {
 		const engine = createImagePipelineEngine("missing", "missing", {
 			decoders: new Map(),

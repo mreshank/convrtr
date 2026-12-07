@@ -118,6 +118,10 @@ export const mp4ToGif: Tool = {
 				a: "GIF stores each frame's duration in hundredths of a second, so only certain frame rates can be expressed exactly. 12 or 20 frames per second land precisely; 15 becomes about 14.3. convrtr tells you when the rate it can store differs from the one you asked for.",
 			},
 			{
+				q: "What happens with a long video?",
+				a: "A GIF is built from decoded frames held in memory, so convrtr keeps it to 300 frames at 480px wide, and fewer at larger widths. If the clip needs more, it first lowers the frame rate, down to 5 frames per second, so the GIF still plays at real speed. If even that is too many, it takes frames evenly across the whole clip and plays them at 5 frames per second, as a time-lapse. Either way it tells you exactly what it did. To keep smooth, real-time motion, trim the clip to the part you want.",
+			},
+			{
 				q: "Should I use a video instead?",
 				a: "For anything more than a few seconds, usually yes — an MP4 or WebM will look better and be far smaller. GIF earns its place where autoplay without a player matters, which is why it survives in chat apps and documentation.",
 			},

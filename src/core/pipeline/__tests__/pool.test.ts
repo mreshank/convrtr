@@ -38,6 +38,20 @@ describe("resolveConcurrency", () => {
 	it("respects a custom cap", () => {
 		expect(resolveConcurrency(32, 2)).toBe(2);
 	});
+
+	it("runs fewer jobs at once on low-memory devices", () => {
+		// The Android phones whose AVIF batches failed: 8 cores, 4 GB or less.
+		expect(resolveConcurrency(8, undefined, 4)).toBe(2);
+		expect(resolveConcurrency(8, undefined, 2)).toBe(1);
+		expect(resolveConcurrency(8, undefined, 0.5)).toBe(1);
+		expect(resolveConcurrency(4, undefined, 6)).toBe(3);
+	});
+
+	it("leaves the core-based limit alone when memory is ample or unknown", () => {
+		expect(resolveConcurrency(16, undefined, 8)).toBe(8);
+		expect(resolveConcurrency(8, undefined, undefined)).toBe(7);
+		expect(resolveConcurrency(8, undefined, Number.NaN)).toBe(7);
+	});
 });
 
 describe("runPool", () => {

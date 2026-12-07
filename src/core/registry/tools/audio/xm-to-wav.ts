@@ -70,6 +70,10 @@ export const xmToWav: Tool = {
 				a: "Modern DAWs, streaming platforms, video editors, and mobile devices cannot natively render multi-channel tracked pattern data. Converting XM files to 16-bit linear stereo PCM WAV allows music producers, game developers, and retro enthusiasts to listen, sample, remix, and preserve iconic chiptune compositions anywhere.",
 			},
 			{
+				q: "Can I convert .xm files downloaded from Ximalaya?",
+				a: "No. The Ximalaya audiobook app also uses the .xm extension, but its downloads are encrypted audio, not FastTracker II modules. convrtr recognises them and explains why they cannot be converted, rather than attempting to break their protection.",
+			},
+			{
 				q: "Are my tracker modules uploaded to a remote server?",
 				a: "Never. All pattern unpacking, instrument synthesis, delta sample decoding, and audio mixing run 100% locally inside your browser memory using pure TypeScript. No audio files or data are ever transmitted across the internet.",
 			},

@@ -29,14 +29,14 @@ Following the file header, the audio stream is packed into continuous 20-millise
 
 ---
 
-## 3. convrtr's Client-Side Speech Synthesizer
+## 3. How convrtr Decodes AMR
 
-When you drop an `.amr` file into convrtr, decoding occurs entirely in your browser sandbox:
+No browser can play AMR, so convrtr decodes it with ffmpeg compiled to WebAssembly. The first AMR conversion asks before downloading that decoder (about 31MB); after that it is cached and runs offline.
 
-1. **Header Identification:** Detects narrowband vs wideband format signatures.
-2. **Frame Mode Parsing:** Steps through the TOC byte stream, validating frame lengths and accumulating bitrate statistics.
-3. **LPC Synthesis:** Converts reflection coefficients and adaptive pitch delays into continuous 16-bit linear PCM speech waveforms.
-4. **WAV Encoding:** Writes a RIFF WAVE audio container with standard 44-byte format chunk headers.
+1. **Header Identification:** Detects narrowband (`#!AMR`) vs wideband (`#!AMR-WB`) streams, adds the header to streams saved without one, and passes AMR inside 3GP or MP4 recordings straight through.
+2. **Frame Validation:** Steps through the TOC bytes to confirm the file really is AMR before any decoder is fetched. WeChat and QQ voice notes that only carry the `.amr` extension are recognised as Silk and decoded with the Silk decoder instead.
+3. **ACELP Decoding:** ffmpeg's `amrnb` and `amrwb` decoders, implementations of the 3GPP reference algorithms, reconstruct the speech as 16-bit linear PCM.
+4. **WAV Encoding:** The samples are written as a RIFF WAVE file at the rate and channel layout you chose.
 
 ---
 

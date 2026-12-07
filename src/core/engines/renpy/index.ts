@@ -17,7 +17,8 @@ export const rpaToZipEngine: Engine = {
 		input: ArrayBuffer,
 		_params: Record<string, ParamValue>,
 		onProgress: (ratio: number, phase: string) => void,
+		onNotice?: (message: string) => void,
 	) {
-		return extractRpaToZip(input, onProgress);
+		return extractRpaToZip(input, onProgress, onNotice);
 	},
 };

@@ -118,12 +118,43 @@ describe("Telegram export Parser & Engine", () => {
 		expect(md).toContain("[the menu](https://example.com/menu)");
 	});
 
-	it("throws on non-JSON and chatless JSON", () => {
+	it("classifies non-JSON and chatless JSON as unsupported input", () => {
+		const unsupported = expect.objectContaining({
+			code: "UNSUPPORTED_INPUT",
+		});
 		expect(() => parseTelegramChat(new TextEncoder().encode("nope"))).toThrow(
-			"not valid JSON",
+			unsupported,
+		);
+		expect(() => parseTelegramChat(bytes({ about: "nothing" }))).toThrow(
+			unsupported,
 		);
 		expect(() => parseTelegramChat(bytes({ about: "nothing" }))).toThrow(
 			"No chats found",
+		);
+	});
+
+	it("rejects other JSON, such as a converted Flash save, before rendering", async () => {
+		// The production report: sol-to-json output (an empty object, then a
+		// non-empty one) chained into this tool.
+		for (const doc of [{}, [], { gold: 500, hero: "Ana" }]) {
+			await expect(
+				telegramToMarkdownEngine.run(
+					bytes(doc).buffer.slice(0) as ArrayBuffer,
+					{},
+					() => {},
+				),
+			).rejects.toMatchObject({
+				name: "InputError",
+				code: "UNSUPPORTED_INPUT",
+			});
+		}
+	});
+
+	it("classifies a Telegram export cut off mid-file as corrupt", () => {
+		const whole = JSON.stringify(SINGLE_CHAT);
+		const cut = new TextEncoder().encode(whole.slice(0, whole.length / 2));
+		expect(() => parseTelegramChat(cut)).toThrow(
+			expect.objectContaining({ code: "CORRUPT_INPUT" }),
 		);
 	});
 });

@@ -47,28 +47,20 @@ describe("Skype & WeChat Silk v3 Parser & Engine", () => {
 	});
 
 	it("normalizes WeChat 0x02 prefix and standard Silk v3 headers", () => {
-		const standard = new TextEncoder().encode("#!SILK_V3\x00\x05mock");
+		// "#!SILK_V3" followed by one 4-byte packet
+		const standard = new TextEncoder().encode("#!SILK_V3\x04\x00mock");
 		const normalizedStd = normalizeSilkBytes(standard);
-		expect(normalizedStd.length).toBe(1 + standard.length);
 		expect(normalizedStd[0]).toBe(0x02);
 		expect(normalizedStd[1]).toBe(0x23); // '#'
+		expect(normalizedStd.subarray(10, 16)).toEqual(standard.subarray(9));
+		// Ends with the explicit 0xFFFF terminator
+		expect(Array.from(normalizedStd.subarray(-2))).toEqual([0xff, 0xff]);
 
-		// WeChat voice message with 0x02 prefix
+		// WeChat voice message with 0x02 prefix normalizes to the same stream
 		const weChatBytes = new Uint8Array(1 + standard.length);
 		weChatBytes[0] = 0x02;
 		weChatBytes.set(standard, 1);
-
-		const normalizedWc = normalizeSilkBytes(weChatBytes);
-		expect(normalizedWc.length).toBe(weChatBytes.length);
-		expect(normalizedWc[0]).toBe(0x02);
-		expect(normalizedWc[1]).toBe(0x23); // '#'
-
-		// Raw bytes without header
-		const raw = new Uint8Array([0x10, 0x20, 0x30]);
-		const normalizedRaw = normalizeSilkBytes(raw);
-		expect(normalizedRaw.length).toBe(1 + 9 + raw.length);
-		expect(normalizedRaw[0]).toBe(0x02);
-		expect(normalizedRaw[1]).toBe(0x23);
+		expect(normalizeSilkBytes(weChatBytes)).toEqual(normalizedStd);
 	});
 
 	it("decodes encoded Silk audio stream into playable WAV", async () => {

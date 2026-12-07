@@ -145,11 +145,57 @@ describe("Shapefile set Parser & Engine", () => {
 		expect(geo.features).toHaveLength(1);
 	});
 
-	it("rejects non-archives and sets without .shp", () => {
+	it("classifies non-archives and sets without .shp as unsupported input", () => {
 		expect(() => convertShpZipToGeoJson(new Uint8Array(50).fill(9))).toThrow(
-			"Invalid archive",
+			expect.objectContaining({
+				code: "UNSUPPORTED_INPUT",
+				message: expect.stringMatching(/not a ZIP archive/),
+			}),
 		);
 		const noShp = zipped({ "a.dbf": buildDbf(["N"], [["x"]]) });
-		expect(() => convertShpZipToGeoJson(noShp)).toThrow("no .shp");
+		expect(() => convertShpZipToGeoJson(noShp)).toThrow(
+			expect.objectContaining({
+				code: "UNSUPPORTED_INPUT",
+				message: expect.stringMatching(/does not contain a Shapefile/),
+			}),
+		);
+	});
+
+	it("rejects an unrelated ZIP from its directory, without inflating members", () => {
+		// The production case: a large game archive offered as a Shapefile.
+		// Its member's deflate stream is deliberately broken, so the only way
+		// to reach the "no Shapefile" verdict is to decide from the central
+		// directory before decompressing anything.
+		const zip = fflate.zipSync({
+			"maps/e1m1.wad": new Uint8Array(4096).map((_, i) => (i * 31) % 251),
+			"__MACOSX/._decoy.shp": new Uint8Array(200),
+		});
+		const nameLen = new DataView(zip.buffer).getUint16(26, true);
+		zip.fill(0xff, 30 + nameLen, 30 + nameLen + 64);
+
+		expect(() => convertShpZipToGeoJson(zip)).toThrow(
+			expect.objectContaining({ code: "UNSUPPORTED_INPUT" }),
+		);
+	});
+
+	it("pairs each .shp with the .dbf of the same name", () => {
+		const shp = buildShp([{ type: "point", pts: [1, 2] }]);
+		const out = convertShpZipToGeoJson(
+			zipped({
+				"other.dbf": buildDbf(["NAME"], [["Wrong"]]),
+				"roads.shp": shp,
+				"roads.dbf": buildDbf(["NAME"], [["Right"]]),
+			}),
+		);
+		const geo = JSON.parse(new TextDecoder().decode(out)) as {
+			features: Array<{ properties: Record<string, string> }>;
+		};
+		expect(geo.features[0]?.properties.NAME).toBe("Right");
+	});
+
+	it("classifies a damaged .shp member as corrupt input", () => {
+		expect(() =>
+			convertShpZipToGeoJson(zipped({ "a.shp": new Uint8Array(120) })),
+		).toThrow(expect.objectContaining({ code: "CORRUPT_INPUT" }));
 	});
 });

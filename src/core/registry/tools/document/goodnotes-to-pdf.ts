@@ -23,7 +23,7 @@ export const goodnotesToPdf: Tool = {
 				id: "lossless",
 				label: "Vector Lossless",
 				explanation:
-					"Extracts original vector PDF pages and merges them into a single PDF document with 100% preservation of text and strokes.",
+					"Merges the notebook's imported PDF pages and inserted pictures into a single PDF without re-encoding them. Handwriting drawn in GoodNotes is stored as app-specific stroke data and is not rendered.",
 				params: {},
 			},
 		],
@@ -38,11 +38,11 @@ export const goodnotesToPdf: Tool = {
 		faq: [
 			{
 				q: "Can I open GoodNotes files on Windows or Android?",
-				a: "GoodNotes does not natively support Windows or Android without cloud sync and an active subscription. This tool extracts the original PDF pages embedded inside the .goodnotes archive and compiles them into a standard PDF you can open on any device.",
+				a: "GoodNotes does not natively support Windows or Android without cloud sync and an active subscription. This tool extracts the original PDF pages and pictures embedded inside the .goodnotes archive and compiles them into a standard PDF you can open on any device.",
 			},
 			{
 				q: "Will handwriting, annotations, and sketches be preserved?",
-				a: "Yes. The extractor preserves the exact vector page layers and rendered drawings stored in the GoodNotes container.",
+				a: "No. GoodNotes stores handwriting, typed text and shapes as its own stroke data, which this tool does not render. You get the imported PDFs and pictures the notebook contains, and the result says so whenever handwriting is left out. A notebook with handwriting only becomes its preview thumbnail. For a full export with handwriting, use Export as PDF in the GoodNotes app.",
 			},
 			{
 				q: "Is my personal data or schoolwork kept private?",

@@ -81,17 +81,57 @@ describe("scormToZipEngine", () => {
 		expect(progress).toContain("DONE");
 	});
 
-	it("rejects non-SCORM or corrupt zip archives", async () => {
+	it("classifies non-ZIP and non-SCORM archives as unsupported input", async () => {
 		const tooSmall = new Uint8Array([1, 2, 3]);
 		await expect(
 			scormToZipEngine.run(tooSmall.buffer as ArrayBuffer, {}, () => {}),
-		).rejects.toThrow(/invalid or corrupted/i);
+		).rejects.toMatchObject({
+			code: "UNSUPPORTED_INPUT",
+			message: expect.stringMatching(/not a ZIP archive/),
+		});
 
 		const regularZip = zipSync({
 			"random_note.txt": new TextEncoder().encode("just a note"),
+			// Substrings that used to pass for Captivate's ar/ and dr/ folders.
+			"sidebar/calendar/icon.png": new Uint8Array(4000).fill(1),
 		});
 		await expect(
 			scormToZipEngine.run(regularZip.buffer as ArrayBuffer, {}, () => {}),
-		).rejects.toThrow(/no scorm manifest/i);
+		).rejects.toMatchObject({
+			code: "UNSUPPORTED_INPUT",
+			message: expect.stringMatching(/imsmanifest\.xml/),
+		});
+	});
+
+	it("rejects an unrelated ZIP from its directory, without inflating members", async () => {
+		// The production case: a 63 MB Photoshop brush set chained into a ZIP.
+		// The member's deflate stream is deliberately broken, so the only way
+		// to reach the "not a course" verdict is to decide from the central
+		// directory before decompressing anything.
+		const zip = zipSync({
+			"Brushes.abr": new Uint8Array(4096).map((_, i) => (i * 31) % 251),
+		});
+		const nameLen = new DataView(zip.buffer).getUint16(26, true);
+		zip.fill(0xff, 30 + nameLen, 30 + nameLen + 64);
+
+		await expect(
+			scormToZipEngine.run(zip.buffer as ArrayBuffer, {}, () => {}),
+		).rejects.toMatchObject({ code: "UNSUPPORTED_INPUT" });
+	});
+
+	it("accepts a Captivate package by its ar/ and dr/ folders", async () => {
+		const zip = zipSync({
+			"index.html": new TextEncoder().encode("<html></html>"),
+			"ar/narration.mp3": new Uint8Array(3000).fill(7),
+			"dr/slide1.png": new Uint8Array(3000).fill(9),
+		});
+		const out = await scormToZipEngine.run(
+			zip.buffer as ArrayBuffer,
+			{},
+			() => {},
+		);
+		const unzipped = unzipSync(new Uint8Array(out));
+		expect(unzipped["audio/narration.mp3"]).toBeDefined();
+		expect(unzipped["images/slide1.png"]).toBeDefined();
 	});
 });

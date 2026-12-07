@@ -1,3 +1,4 @@
+import { InputError } from "@/core/pipeline/input-error";
 import type {
 	ModConversionOptions,
 	ModConversionResult,
@@ -17,6 +18,136 @@ function periodToFrequency(period: number): number {
 	return PAULA_PAL_CLOCK / (period * 2);
 }
 
+/** Header size of a 31-sample module: title, 31 sample headers, order table, tag. */
+const HEADER_31 = 1084;
+/** Header size of a 15-sample Ultimate SoundTracker module, which has no tag. */
+const HEADER_15 = 600;
+
+/**
+ * Channel count named by the 4-byte tag at offset 1080, or undefined when
+ * the tag is not one a tracker writes (then the file is either a 15-sample
+ * SoundTracker module or not a module at all).
+ */
+export function channelsForModTag(tag: string): number | undefined {
+	switch (tag) {
+		case "M.K.":
+		case "M!K!":
+		case "M&K!":
+		case "N.T.":
+		case "FLT4":
+		case "NSMS":
+		case "LARD":
+		case "PATT":
+			return 4;
+		case "CD61":
+			return 6;
+		case "FLT8":
+		case "OCTA":
+		case "OKTA":
+		case "CD81":
+			return 8;
+	}
+	let m = /^(\d)CHN$/.exec(tag);
+	if (m) return Number(m[1]);
+	m = /^(\d\d)C[HN]$/.exec(tag);
+	if (m) return Number(m[1]);
+	m = /^TDZ(\d)$/.exec(tag);
+	if (m) return Number(m[1]);
+	m = /^FA0(\d)$/.exec(tag);
+	if (m) return Number(m[1]);
+	return undefined;
+}
+
+interface ModLayout {
+	sampleCount: 15 | 31;
+	headerSize: number;
+	channels: number;
+	formatTag: string;
+}
+
+function readTag(buffer: Uint8Array): string {
+	let tag = "";
+	for (let i = 1080; i < 1084; i++) tag += String.fromCharCode(buffer[i] ?? 0);
+	return tag;
+}
+
+function isPrintableTag(tag: string): boolean {
+	return tag.length === 4 && /^[\x20-\x7e]{4}$/.test(tag);
+}
+
+/**
+ * True when the bytes read sensibly as a 15-sample Ultimate SoundTracker
+ * module: volumes in range, a song length of 1-128 and an order table of
+ * plausible pattern numbers whose patterns fit in the file.
+ */
+function looksLike15Sample(buffer: Uint8Array): boolean {
+	if (buffer.length < HEADER_15 + 1024) return false;
+	for (let i = 0; i < 15; i++) {
+		const base = 20 + i * 30;
+		if ((buffer[base + 25] ?? 0) > 64) return false; // volume
+		if ((buffer[base + 24] ?? 0) > 0x0f) return false; // finetune nibble
+	}
+	const songLength = buffer[470] ?? 0;
+	if (songLength < 1 || songLength > 128) return false;
+	let maxPattern = 0;
+	for (let i = 0; i < 128; i++) {
+		const pat = buffer[472 + i] ?? 0;
+		if (pat >= 64) return false;
+		if (pat > maxPattern) maxPattern = pat;
+	}
+	return HEADER_15 + (maxPattern + 1) * 1024 <= buffer.length;
+}
+
+/** True when the 31 sample headers and song length are in range. */
+function looksLike31Sample(buffer: Uint8Array): boolean {
+	for (let i = 0; i < 31; i++) {
+		if ((buffer[20 + i * 30 + 25] ?? 0) > 64) return false;
+	}
+	const songLength = buffer[950] ?? 0;
+	return songLength >= 1 && songLength <= 128;
+}
+
+function detectModLayout(buffer: Uint8Array): ModLayout {
+	if (buffer.length >= HEADER_31) {
+		const tag = readTag(buffer);
+		const tagged = channelsForModTag(tag);
+		if (tagged !== undefined && tagged > 0) {
+			return {
+				sampleCount: 31,
+				headerSize: HEADER_31,
+				channels: Math.min(32, tagged),
+				formatTag: tag,
+			};
+		}
+		if (
+			!looksLike15Sample(buffer) &&
+			(isPrintableTag(tag) || looksLike31Sample(buffer))
+		) {
+			// An unrecognised tracker tag: assume the common 4-channel layout.
+			return {
+				sampleCount: 31,
+				headerSize: HEADER_31,
+				channels: 4,
+				formatTag: tag,
+			};
+		}
+	}
+	if (looksLike15Sample(buffer)) {
+		return {
+			sampleCount: 15,
+			headerSize: HEADER_15,
+			channels: 4,
+			formatTag: "",
+		};
+	}
+	throw new InputError(
+		"UNSUPPORTED_INPUT",
+		buffer.length < HEADER_31
+			? `This file is not a MOD module. At ${buffer.length} bytes it is too small to hold a module header.`
+			: "This file is not a MOD module. It has no tracker signature and does not read as a 15-sample SoundTracker module either.",
+	);
+}
+
 /**
  * Parses an Amiga ProTracker / SoundTracker (.mod) module file.
  */
@@ -25,11 +156,8 @@ export function parseMod(input: Uint8Array | ArrayBuffer): {
 	patterns: ModPattern[];
 } {
 	const buffer = input instanceof Uint8Array ? input : new Uint8Array(input);
-	if (buffer.length < 1084) {
-		throw new Error(
-			`Invalid MOD file: size (${buffer.length} bytes) is smaller than the 1084-byte header.`,
-		);
-	}
+	const layout = detectModLayout(buffer);
+	const { sampleCount, channels, formatTag } = layout;
 
 	const decoder = new TextDecoder("ascii");
 
@@ -37,11 +165,11 @@ export function parseMod(input: Uint8Array | ArrayBuffer): {
 	let title = decoder.decode(buffer.subarray(0, 20)).replace(/\0/g, "").trim();
 	if (!title) title = "Untitled Module";
 
-	// 20..949: 31 Sample headers (30 bytes each)
+	// 20..: 15 or 31 sample headers (30 bytes each)
 	const samples: ModSample[] = [];
 	let ptr = 20;
 
-	for (let i = 0; i < 31; i++) {
+	for (let i = 0; i < sampleCount; i++) {
 		const name = decoder
 			.decode(buffer.subarray(ptr, ptr + 22))
 			.replace(/\0/g, "")
@@ -54,13 +182,23 @@ export function parseMod(input: Uint8Array | ArrayBuffer): {
 		if (finetune & 0x08) finetune -= 16; // Signed nibble -8..+7
 
 		const volume = Math.min(64, buffer[ptr + 25] ?? 0);
-		const repeatOffsetWords =
+		const repeatOffsetRaw =
 			((buffer[ptr + 26] ?? 0) << 8) | (buffer[ptr + 27] ?? 0);
 		const repeatLengthWords =
 			((buffer[ptr + 28] ?? 0) << 8) | (buffer[ptr + 29] ?? 0);
 
-		const repeatOffset = repeatOffsetWords * 2;
-		const repeatLength = repeatLengthWords * 2;
+		// Ultimate SoundTracker stored the loop start in bytes; ProTracker in words.
+		let repeatOffset =
+			sampleCount === 15 ? repeatOffsetRaw : repeatOffsetRaw * 2;
+		let repeatLength = repeatLengthWords * 2;
+		if (repeatLength > 2 && repeatOffset + repeatLength > length) {
+			// Some converters wrote a byte offset into a word field.
+			if (repeatOffset / 2 + repeatLength <= length) {
+				repeatOffset /= 2;
+			} else {
+				repeatLength = Math.max(0, length - repeatOffset);
+			}
+		}
 
 		samples.push({
 			name,
@@ -74,47 +212,48 @@ export function parseMod(input: Uint8Array | ArrayBuffer): {
 
 		ptr += 30;
 	}
+	// Unused slots so sample numbers 16-31 index safely in 15-sample modules.
+	while (samples.length < 31) {
+		samples.push({
+			name: "",
+			length: 0,
+			finetune: 0,
+			volume: 0,
+			repeatOffset: 0,
+			repeatLength: 0,
+			data: new Int8Array(0),
+		});
+	}
 
-	// 950: Song length (1..128)
-	const songLength = Math.max(1, Math.min(128, buffer[950] ?? 1));
-	// 951: Restart position / CIA flag
-	const restartPos = buffer[951] ?? 0;
+	// Song length (1..128), restart position, then the 128-entry order table
+	const songLength = Math.max(1, Math.min(128, buffer[ptr] ?? 1));
+	const restartPos = buffer[ptr + 1] ?? 0;
+	const orderTableAt = ptr + 2;
 
-	// 952..1079: Pattern order table (128 bytes)
 	const patternTable: number[] = [];
-	let maxPattern = 0;
+	let maxInSong = 0;
+	let maxInTable = 0;
 	for (let i = 0; i < 128; i++) {
-		const pat = buffer[952 + i] ?? 0;
+		const pat = buffer[orderTableAt + i] ?? 0;
 		patternTable.push(pat);
-		if (i < songLength && pat > maxPattern) {
-			maxPattern = pat;
-		}
+		if (pat > maxInTable) maxInTable = pat;
+		if (i < songLength && pat > maxInSong) maxInSong = pat;
 	}
 
-	// 1080..1083: Format tag
-	const formatTag = decoder.decode(buffer.subarray(1080, 1084));
-	let channels = 4;
-	if (
-		formatTag === "M.K." ||
-		formatTag === "M!K!" ||
-		formatTag === "FLT4" ||
-		formatTag === "4CHN"
-	) {
-		channels = 4;
-	} else if (formatTag === "2CHN") {
-		channels = 2;
-	} else if (formatTag === "6CHN") {
-		channels = 6;
-	} else if (
-		formatTag === "8CHN" ||
-		formatTag === "OCTA" ||
-		formatTag === "CD81"
-	) {
-		channels = 8;
-	}
-
-	const numPatterns = maxPattern + 1;
-	ptr = 1084;
+	// ProTracker stores every pattern up to the highest entry anywhere in the
+	// order table, including entries past the song length. Some trackers do
+	// not, so pick whichever count makes the sample data end at the file end.
+	const patternBytes = 64 * channels * 4;
+	const sampleBytes = samples.reduce((n, s) => n + s.length, 0);
+	const misfit = (count: number) =>
+		Math.abs(
+			buffer.length - (layout.headerSize + count * patternBytes + sampleBytes),
+		);
+	const numPatterns =
+		misfit(maxInSong + 1) < misfit(maxInTable + 1)
+			? maxInSong + 1
+			: maxInTable + 1;
+	ptr = layout.headerSize;
 
 	// Read pattern data
 	const patterns: ModPattern[] = [];
@@ -139,7 +278,8 @@ export function parseMod(input: Uint8Array | ArrayBuffer): {
 				const b3 = buffer[ptr + 3] ?? 0;
 				ptr += 4;
 
-				const sampleNumber = ((b0 & 0xf0) >>> 4) | (b2 & 0xf0);
+				// Sample number: high nibble in byte 0, low nibble in byte 2.
+				const sampleNumber = (b0 & 0xf0) | (b2 >>> 4);
 				const period = ((b0 & 0x0f) << 8) | b1;
 				const effect = b2 & 0x0f;
 				const param = b3;
@@ -152,7 +292,7 @@ export function parseMod(input: Uint8Array | ArrayBuffer): {
 	}
 
 	// Read 8-bit signed PCM sample data
-	for (let i = 0; i < 31; i++) {
+	for (let i = 0; i < sampleCount; i++) {
 		const s = samples[i];
 		if (s && s.length > 0 && ptr < buffer.length) {
 			const avail = Math.min(s.length, buffer.length - ptr);
@@ -232,6 +372,12 @@ function createWavHeader(
 
 interface ChannelState {
 	sampleIdx: number; // 0..30 (-1 if none)
+	/**
+	 * Whether the sample is sounding. Kept apart from `sampleIdx` because a
+	 * note with no sample number replays the channel's last sample, even
+	 * after a one-shot sample has run out.
+	 */
+	active: boolean;
 	samplePos: number;
 	period: number;
 	volume: number; // 0..64
@@ -272,6 +418,7 @@ export function convertModToWav(
 	for (let i = 0; i < header.channels; i++) {
 		channels.push({
 			sampleIdx: -1,
+			active: false,
 			samplePos: 0,
 			period: 0,
 			volume: 0,
@@ -329,13 +476,16 @@ export function convertModToWav(
 			}
 
 			if (note.period > 0) {
-				if (note.effect === 0x03) {
-					// Tone Portamento
+				if (note.effect === 0x03 || note.effect === 0x05) {
+					// Tone Portamento (5xy keeps the previous speed)
 					cState.portamentoTarget = note.period;
-					if (note.param > 0) cState.portamentoSpeed = note.param;
+					if (note.effect === 0x03 && note.param > 0) {
+						cState.portamentoSpeed = note.param;
+					}
 				} else {
 					cState.period = note.period;
 					cState.samplePos = 0;
+					cState.active = cState.sampleIdx >= 0;
 				}
 			}
 
@@ -344,6 +494,18 @@ export function convertModToWav(
 				case 0x0c: // Set volume
 					cState.volume = Math.min(64, note.param);
 					break;
+				case 0x0e: {
+					const sub = note.param >> 4;
+					const amount = note.param & 0x0f;
+					if (sub === 0x0a) {
+						// Fine volume slide up
+						cState.volume = Math.min(64, cState.volume + amount);
+					} else if (sub === 0x0b) {
+						// Fine volume slide down
+						cState.volume = Math.max(0, cState.volume - amount);
+					}
+					break;
+				}
 				case 0x0b: // Position jump
 					jumpToOrder = note.param;
 					jumpToRow = 0;
@@ -353,10 +515,10 @@ export function convertModToWav(
 					// Param is BCD row number
 					jumpToRow = (note.param >> 4) * 10 + (note.param & 0x0f);
 					break;
-				case 0x0f: // Set speed or tempo
-					if (note.param <= 32 && note.param > 0) {
+				case 0x0f: // Set speed (01-1F) or tempo (20-FF)
+					if (note.param < 0x20 && note.param > 0) {
 						speed = note.param;
-					} else if (note.param > 32) {
+					} else if (note.param >= 0x20) {
 						bpm = note.param;
 					}
 					break;
@@ -380,13 +542,30 @@ export function convertModToWav(
 					const cState = channels[ch];
 					if (!cState) continue;
 
+					if (
+						note.effect === 0x0a ||
+						note.effect === 0x05 ||
+						note.effect === 0x06
+					) {
+						// Volume slide: up by x, otherwise down by y
+						const up = note.param >> 4;
+						const down = note.param & 0x0f;
+						cState.volume =
+							up > 0
+								? Math.min(64, cState.volume + up)
+								: Math.max(0, cState.volume - down);
+					}
+
 					if (note.effect === 0x01) {
 						// Portamento Up (frequency up, period down)
 						cState.period = Math.max(113, cState.period - note.param);
 					} else if (note.effect === 0x02) {
 						// Portamento Down (frequency down, period up)
 						cState.period = Math.min(856, cState.period + note.param);
-					} else if (note.effect === 0x03 && cState.portamentoTarget > 0) {
+					} else if (
+						(note.effect === 0x03 || note.effect === 0x05) &&
+						cState.portamentoTarget > 0
+					) {
 						// Tone Portamento
 						if (cState.period < cState.portamentoTarget) {
 							cState.period = Math.min(
@@ -412,7 +591,9 @@ export function convertModToWav(
 
 				for (let ch = 0; ch < header.channels; ch++) {
 					const cState = channels[ch];
-					if (!cState || cState.sampleIdx < 0 || cState.period <= 0) continue;
+					if (!cState?.active || cState.sampleIdx < 0 || cState.period <= 0) {
+						continue;
+					}
 
 					const smp = header.samples[cState.sampleIdx];
 					if (!smp || smp.data.length === 0) continue;
@@ -441,7 +622,7 @@ export function convertModToWav(
 								((cState.samplePos - smp.repeatOffset) % smp.repeatLength);
 						}
 					} else if (cState.samplePos >= smp.length) {
-						cState.sampleIdx = -1; // Finished
+						cState.active = false; // One-shot sample finished
 					}
 				}
 

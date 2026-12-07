@@ -17,7 +17,8 @@ export const scormToZipEngine: Engine = {
 		input: ArrayBuffer,
 		_params: Record<string, ParamValue>,
 		onProgress: (ratio: number, phase: string) => void,
+		onNotice?: (message: string) => void,
 	) {
-		return extractScormToZip(input, onProgress);
+		return extractScormToZip(input, onProgress, onNotice);
 	},
 };

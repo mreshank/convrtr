@@ -1,3 +1,4 @@
+import { InputError } from "@/core/pipeline/input-error";
 import type {
 	XmConversionOptions,
 	XmConversionResult,
@@ -21,75 +22,85 @@ function readAscii(bytes: Uint8Array, offset: number, length: number): string {
 }
 
 /**
- * Parses and synthesizes a Triton FastTracker II Extended Module (.xm) file
- * into a universal 16-bit stereo linear PCM RIFF WAV audio file.
+ * "Extended Module:" without its trailing space, compared case-insensitively:
+ * a few early trackers wrote "Extended module: ".
  */
-export function convertXmToWav(
-	input: Uint8Array | ArrayBuffer,
-	options: XmConversionOptions = {},
-	onProgress?: (ratio: number, phase: string) => void,
-): XmConversionResult {
-	onProgress?.(0.05, "READ_HEADER");
-	const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+const XM_SIGNATURE = "extended module:";
 
-	if (bytes.length < 336) {
-		throw new Error(
-			`Invalid XM file: File size (${bytes.length} bytes) is too small to contain an XM header.`,
+/** Fixed fields up to and including the default BPM. */
+const XM_FIXED_HEADER_BYTES = 80;
+
+/**
+ * True when the file opens with an ID3v2 tag ("ID3", major version 2-4,
+ * syncsafe size bytes). A FastTracker module never does; a Ximalaya .xm
+ * download always does, because it is an encrypted audiobook track whose
+ * ID3 tag carries the encryption parameters.
+ */
+export function startsWithId3v2(bytes: Uint8Array): boolean {
+	if (bytes.length < 10) return false;
+	if (bytes[0] !== 0x49 || bytes[1] !== 0x44 || bytes[2] !== 0x33) return false;
+	const major = bytes[3] ?? 0;
+	if (major < 2 || major > 4) return false;
+	for (let i = 6; i < 10; i++) {
+		if (((bytes[i] ?? 0) & 0x80) !== 0) return false;
+	}
+	return true;
+}
+
+/**
+ * Throws an `InputError` unless `bytes` starts like a FastTracker II module.
+ */
+export function assertXmSignature(bytes: Uint8Array): void {
+	let sig = "";
+	for (let i = 0; i < XM_SIGNATURE.length && i < bytes.length; i++) {
+		sig += String.fromCharCode(bytes[i] ?? 0).toLowerCase();
+	}
+	if (sig === XM_SIGNATURE) return;
+
+	if (startsWithId3v2(bytes)) {
+		throw new InputError(
+			"UNSUPPORTED_INPUT",
+			"This looks like an encrypted Ximalaya audiobook download, not a FastTracker II module. Ximalaya .xm files are protected audio, and convrtr cannot convert them.",
 		);
 	}
+	throw new InputError(
+		"UNSUPPORTED_INPUT",
+		'This file is not a FastTracker II module. XM modules start with the text "Extended Module:", and this file does not.',
+	);
+}
 
-	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+function emptyNote(): XmNote {
+	return { note: 0, instrument: 0, volume: 0, effectType: 0, effectParam: 0 };
+}
 
-	// Verify "Extended Module: " signature (17 bytes)
-	const sig = readAscii(bytes, 0, 17);
-	if (!sig.startsWith("Extended Module")) {
-		throw new Error("Invalid XM file: Missing 'Extended Module: ' signature.");
-	}
-
-	const title = readAscii(bytes, 17, 20) || "Untitled XM Module";
-	const trackerName = readAscii(bytes, 38, 20) || "FastTracker II";
-	const version = view.getUint16(58, true);
-	const headerSize = view.getUint32(60, true);
-	const songLength = view.getUint16(64, true);
-	const restartPos = view.getUint16(66, true);
-	const channels = Math.max(1, Math.min(32, view.getUint16(68, true)));
-	const patternsCount = view.getUint16(70, true);
-	const instrumentsCount = view.getUint16(72, true);
-	const flags = view.getUint16(74, true);
-	const defaultTempo = Math.max(1, view.getUint16(76, true) || 6);
-	const defaultBpm = Math.max(32, view.getUint16(78, true) || 125);
-
-	const patternOrder: number[] = [];
-	for (let i = 0; i < songLength; i++) {
-		patternOrder.push(bytes[80 + i] ?? 0);
-	}
-
-	const _header: XmHeader = {
-		title,
-		trackerName,
-		version,
-		songLength,
-		restartPos,
-		channels,
-		patternsCount,
-		instrumentsCount,
-		flags,
-		defaultTempo,
-		defaultBpm,
-		patternOrder,
-	};
-
-	let pos = 60 + headerSize;
-
-	onProgress?.(0.15, "PARSE_PATTERNS");
+/**
+ * Reads `count` patterns starting at `pos`. Version 1.02 files store the row
+ * count in one byte (rows - 1); every later version uses two.
+ */
+function readPatterns(
+	bytes: Uint8Array,
+	view: DataView,
+	pos: number,
+	count: number,
+	channels: number,
+	version: number,
+): { patterns: XmPattern[]; pos: number } {
 	const patterns: XmPattern[] = [];
 
-	for (let p = 0; p < patternsCount; p++) {
+	for (let p = 0; p < count; p++) {
 		if (pos + 9 > bytes.length) break;
 
 		const patHeaderLen = view.getUint32(pos, true);
-		const numRows = view.getUint16(pos + 5, true) || 64;
-		const packedDataSize = view.getUint16(pos + 7, true);
+		let numRows: number;
+		let packedDataSize: number;
+		if (version === 0x0102) {
+			numRows = (bytes[pos + 5] ?? 0) + 1;
+			packedDataSize = view.getUint16(pos + 6, true);
+		} else {
+			numRows = view.getUint16(pos + 5, true);
+			packedDataSize = view.getUint16(pos + 7, true);
+		}
+		if (numRows === 0 || numRows > 256) numRows = 64;
 		pos += patHeaderLen;
 
 		const rows: XmNote[][] = [];
@@ -98,15 +109,7 @@ export function convertXmToWav(
 			// Empty pattern
 			for (let r = 0; r < numRows; r++) {
 				const rowNotes: XmNote[] = [];
-				for (let c = 0; c < channels; c++) {
-					rowNotes.push({
-						note: 0,
-						instrument: 0,
-						volume: 0,
-						effectType: 0,
-						effectParam: 0,
-					});
-				}
+				for (let c = 0; c < channels; c++) rowNotes.push(emptyNote());
 				rows.push(rowNotes);
 			}
 		} else {
@@ -117,13 +120,7 @@ export function convertXmToWav(
 
 				for (let c = 0; c < channels; c++) {
 					if (pos >= endPacked) {
-						rowNotes.push({
-							note: 0,
-							instrument: 0,
-							volume: 0,
-							effectType: 0,
-							effectParam: 0,
-						});
+						rowNotes.push(emptyNote());
 						continue;
 					}
 
@@ -161,125 +158,251 @@ export function convertXmToWav(
 		patterns.push({ rows });
 	}
 
-	onProgress?.(0.35, "PARSE_INSTRUMENTS");
+	return { patterns, pos };
+}
+
+interface SampleHeader {
+	name: string;
+	length: number;
+	loopStart: number;
+	loopLength: number;
+	volume: number;
+	finetune: number;
+	type: number;
+	panning: number;
+	relativeNote: number;
+}
+
+interface InstrumentHeader {
+	name: string;
+	sampleMapping: number[];
+	sampleHeaders: SampleHeader[];
+}
+
+/** Reads one instrument header and its sample headers. */
+function readInstrumentHeader(
+	bytes: Uint8Array,
+	view: DataView,
+	pos: number,
+): { header: InstrumentHeader; pos: number } | null {
+	if (pos + 29 > bytes.length) return null;
+
+	const instHeaderSize = view.getUint32(pos, true);
+	const name = readAscii(bytes, pos + 4, 22);
+	const numSamples = view.getUint16(pos + 27, true);
+
+	if (numSamples === 0) {
+		return {
+			header: { name, sampleMapping: new Array(96).fill(0), sampleHeaders: [] },
+			pos: pos + instHeaderSize,
+		};
+	}
+
+	const sampleMapping: number[] = [];
+	for (let k = 0; k < 96; k++) {
+		sampleMapping.push(bytes[pos + 33 + k] ?? 0);
+	}
+
+	pos += instHeaderSize;
+
+	const sampleHeaders: SampleHeader[] = [];
+	for (let s = 0; s < numSamples; s++) {
+		if (pos + 40 > bytes.length) break;
+
+		sampleHeaders.push({
+			length: view.getUint32(pos, true),
+			loopStart: view.getUint32(pos + 4, true),
+			loopLength: view.getUint32(pos + 8, true),
+			volume: bytes[pos + 12] ?? 64,
+			finetune: view.getInt8(pos + 13),
+			type: bytes[pos + 14] ?? 0,
+			panning: bytes[pos + 15] ?? 128,
+			relativeNote: view.getInt8(pos + 16),
+			name: readAscii(bytes, pos + 18, 22),
+		});
+
+		pos += 40;
+	}
+
+	return { header: { name, sampleMapping, sampleHeaders }, pos };
+}
+
+/** Reads the delta-encoded PCM for one instrument's samples. */
+function readSampleData(
+	bytes: Uint8Array,
+	view: DataView,
+	pos: number,
+	sampleHeaders: SampleHeader[],
+): { samples: XmSample[]; pos: number } {
+	const samples: XmSample[] = [];
+
+	for (const sh of sampleHeaders) {
+		const is16Bit = (sh.type & 0x10) !== 0;
+		const sampleCount = is16Bit ? Math.floor(sh.length / 2) : sh.length;
+		const pcm = new Int16Array(
+			Math.min(sampleCount, Math.max(0, bytes.length - pos)),
+		);
+
+		if (is16Bit) {
+			let accum = 0;
+			for (let i = 0; i < pcm.length; i++) {
+				if (pos + 2 > bytes.length) break;
+				const delta = view.getInt16(pos, true);
+				pos += 2;
+				accum = (accum + delta) | 0;
+				accum = Math.max(-32768, Math.min(32767, accum));
+				pcm[i] = accum;
+			}
+		} else {
+			let accum = 0;
+			for (let i = 0; i < pcm.length; i++) {
+				if (pos >= bytes.length) break;
+				const delta = view.getInt8(pos++);
+				accum = (accum + delta) | 0;
+				accum = Math.max(-128, Math.min(127, accum));
+				pcm[i] = accum * 256;
+			}
+		}
+
+		samples.push({
+			name: sh.name,
+			length: pcm.length,
+			loopStart: is16Bit ? Math.floor(sh.loopStart / 2) : sh.loopStart,
+			loopLength: is16Bit ? Math.floor(sh.loopLength / 2) : sh.loopLength,
+			volume: sh.volume,
+			finetune: sh.finetune,
+			type: sh.type,
+			panning: sh.panning,
+			relativeNote: sh.relativeNote,
+			data: pcm,
+		});
+	}
+
+	return { samples, pos };
+}
+
+/**
+ * Parses and synthesizes a Triton FastTracker II Extended Module (.xm) file
+ * into a universal 16-bit stereo linear PCM RIFF WAV audio file.
+ */
+export function convertXmToWav(
+	input: Uint8Array | ArrayBuffer,
+	options: XmConversionOptions = {},
+	onProgress?: (ratio: number, phase: string) => void,
+): XmConversionResult {
+	onProgress?.(0.05, "READ_HEADER");
+	const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+
+	assertXmSignature(bytes);
+
+	if (bytes.length < XM_FIXED_HEADER_BYTES) {
+		throw new InputError(
+			"CORRUPT_INPUT",
+			`This XM module is truncated. It is only ${bytes.length} bytes long, which is not enough for its header.`,
+		);
+	}
+
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+	const title = readAscii(bytes, 17, 20) || "Untitled XM Module";
+	const trackerName = readAscii(bytes, 38, 20) || "FastTracker II";
+	const version = view.getUint16(58, true);
+	const headerSize = view.getUint32(60, true);
+	const songLength = Math.min(256, view.getUint16(64, true));
+	const restartPos = view.getUint16(66, true);
+	const channels = Math.max(1, Math.min(32, view.getUint16(68, true)));
+	const patternsCount = view.getUint16(70, true);
+	const instrumentsCount = view.getUint16(72, true);
+	const flags = view.getUint16(74, true);
+	const defaultTempo = Math.max(1, view.getUint16(76, true) || 6);
+	const defaultBpm = Math.max(32, view.getUint16(78, true) || 125);
+
+	const patternOrder: number[] = [];
+	for (let i = 0; i < songLength; i++) {
+		patternOrder.push(bytes[80 + i] ?? 0);
+	}
+
+	const _header: XmHeader = {
+		title,
+		trackerName,
+		version,
+		songLength,
+		restartPos,
+		channels,
+		patternsCount,
+		instrumentsCount,
+		flags,
+		defaultTempo,
+		defaultBpm,
+		patternOrder,
+	};
+
+	// Versions 1.02 and 1.03 (FT2 betas) store every instrument and sample
+	// header first, then the patterns, then all sample data. 1.04 stores the
+	// patterns first and each instrument's sample data after its headers.
+	const legacyLayout = version === 0x0102 || version === 0x0103;
+
+	let pos = 60 + headerSize;
+	let patterns: XmPattern[] = [];
 	const instruments: XmInstrument[] = [];
 
-	for (let instIdx = 0; instIdx < instrumentsCount; instIdx++) {
-		if (pos + 29 > bytes.length) break;
+	if (!legacyLayout) {
+		onProgress?.(0.15, "PARSE_PATTERNS");
+		({ patterns, pos } = readPatterns(
+			bytes,
+			view,
+			pos,
+			patternsCount,
+			channels,
+			version,
+		));
 
-		const instHeaderSize = view.getUint32(pos, true);
-		const instName = readAscii(bytes, pos + 4, 22);
-		const numSamples = view.getUint16(pos + 27, true);
-
-		if (numSamples === 0) {
+		onProgress?.(0.35, "PARSE_INSTRUMENTS");
+		for (let instIdx = 0; instIdx < instrumentsCount; instIdx++) {
+			const read = readInstrumentHeader(bytes, view, pos);
+			if (!read) break;
+			const data = readSampleData(
+				bytes,
+				view,
+				read.pos,
+				read.header.sampleHeaders,
+			);
+			pos = data.pos;
 			instruments.push({
-				name: instName,
-				samples: [],
-				sampleMapping: new Array(96).fill(0),
-			});
-			pos += instHeaderSize;
-			continue;
-		}
-
-		const sampleMapping: number[] = [];
-		for (let k = 0; k < 96; k++) {
-			sampleMapping.push(bytes[pos + 33 + k] ?? 0);
-		}
-
-		pos += instHeaderSize;
-
-		// Read sample headers
-		const sampleHeaders: Array<{
-			name: string;
-			length: number;
-			loopStart: number;
-			loopLength: number;
-			volume: number;
-			finetune: number;
-			type: number;
-			panning: number;
-			relativeNote: number;
-		}> = [];
-
-		for (let s = 0; s < numSamples; s++) {
-			if (pos + 40 > bytes.length) break;
-
-			const sLength = view.getUint32(pos, true);
-			const sLoopStart = view.getUint32(pos + 4, true);
-			const sLoopLength = view.getUint32(pos + 8, true);
-			const sVol = bytes[pos + 12] ?? 64;
-			const sFinetune = view.getInt8(pos + 13);
-			const sType = bytes[pos + 14] ?? 0;
-			const sPan = bytes[pos + 15] ?? 128;
-			const sRelNote = view.getInt8(pos + 16);
-			const sName = readAscii(bytes, pos + 18, 22);
-
-			sampleHeaders.push({
-				name: sName,
-				length: sLength,
-				loopStart: sLoopStart,
-				loopLength: sLoopLength,
-				volume: sVol,
-				finetune: sFinetune,
-				type: sType,
-				panning: sPan,
-				relativeNote: sRelNote,
-			});
-
-			pos += 40;
-		}
-
-		// Read sample delta PCM data
-		const samples: XmSample[] = [];
-
-		for (let s = 0; s < numSamples; s++) {
-			const sh = sampleHeaders[s];
-			if (!sh) continue;
-
-			const is16Bit = (sh.type & 0x10) !== 0;
-			const sampleCount = is16Bit ? Math.floor(sh.length / 2) : sh.length;
-			const pcm = new Int16Array(sampleCount);
-
-			if (is16Bit) {
-				let accum = 0;
-				for (let i = 0; i < sampleCount; i++) {
-					if (pos + 2 > bytes.length) break;
-					const delta = view.getInt16(pos, true);
-					pos += 2;
-					accum = (accum + delta) | 0;
-					accum = Math.max(-32768, Math.min(32767, accum));
-					pcm[i] = accum;
-				}
-			} else {
-				let accum = 0;
-				for (let i = 0; i < sampleCount; i++) {
-					if (pos >= bytes.length) break;
-					const delta = view.getInt8(pos++);
-					accum = (accum + delta) | 0;
-					accum = Math.max(-128, Math.min(127, accum));
-					pcm[i] = accum * 256;
-				}
-			}
-
-			samples.push({
-				name: sh.name,
-				length: sampleCount,
-				loopStart: is16Bit ? Math.floor(sh.loopStart / 2) : sh.loopStart,
-				loopLength: is16Bit ? Math.floor(sh.loopLength / 2) : sh.loopLength,
-				volume: sh.volume,
-				finetune: sh.finetune,
-				type: sh.type,
-				panning: sh.panning,
-				relativeNote: sh.relativeNote,
-				data: pcm,
+				name: read.header.name,
+				samples: data.samples,
+				sampleMapping: read.header.sampleMapping,
 			});
 		}
+	} else {
+		onProgress?.(0.15, "PARSE_INSTRUMENTS");
+		const headers: InstrumentHeader[] = [];
+		for (let instIdx = 0; instIdx < instrumentsCount; instIdx++) {
+			const read = readInstrumentHeader(bytes, view, pos);
+			if (!read) break;
+			headers.push(read.header);
+			pos = read.pos;
+		}
 
-		instruments.push({
-			name: instName,
-			samples,
-			sampleMapping,
-		});
+		onProgress?.(0.35, "PARSE_PATTERNS");
+		({ patterns, pos } = readPatterns(
+			bytes,
+			view,
+			pos,
+			patternsCount,
+			channels,
+			version,
+		));
+
+		for (const header of headers) {
+			const data = readSampleData(bytes, view, pos, header.sampleHeaders);
+			pos = data.pos;
+			instruments.push({
+				name: header.name,
+				samples: data.samples,
+				sampleMapping: header.sampleMapping,
+			});
+		}
 	}
 
 	onProgress?.(0.55, "SYNTHESIZING_AUDIO");

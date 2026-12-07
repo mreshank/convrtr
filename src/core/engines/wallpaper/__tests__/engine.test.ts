@@ -1,87 +1,106 @@
 import { describe, expect, it } from "vitest";
 import { pkgToMp4Engine } from "../index";
 
-function buildSyntheticPkg(
+/**
+ * Builds a package exactly as Wallpaper Engine writes it (and RePKG reads
+ * it): a length-prefixed magic, a length-prefixed name plus int32 offset and
+ * size per entry, and offsets counted from the end of that header.
+ */
+function buildPkg(
 	files: { name: string; data: Uint8Array }[],
+	magic = "PKGV0001",
 ): ArrayBuffer {
-	const magic = new TextEncoder().encode("PKGV0001");
-	const count = files.length;
+	const encoder = new TextEncoder();
+	const out: number[] = [];
+	const u32 = (value: number) => {
+		for (let i = 0; i < 4; i++) out.push((value >>> (8 * i)) & 0xff);
+	};
+	const str = (value: string) => {
+		const bytes = encoder.encode(value);
+		u32(bytes.length);
+		out.push(...bytes);
+	};
 
-	// Calculate header length
-	let headerLen = 8 + 4;
-	for (const f of files) {
-		const nameBytes = new TextEncoder().encode(f.name);
-		headerLen += 4 + nameBytes.length + 4 + 4;
+	str(magic);
+	u32(files.length);
+	let offset = 0;
+	for (const file of files) {
+		str(file.name);
+		u32(offset);
+		u32(file.data.length);
+		offset += file.data.length;
 	}
-
-	let totalPayload = 0;
-	for (const f of files) totalPayload += f.data.length;
-
-	const buffer = new ArrayBuffer(headerLen + totalPayload);
-	const view = new DataView(buffer);
-	const u8 = new Uint8Array(buffer);
-
-	u8.set(magic, 0);
-	view.setUint32(8, count, true);
-
-	let cursor = 12;
-	let payloadOffset = headerLen;
-
-	for (const f of files) {
-		const nameBytes = new TextEncoder().encode(f.name);
-		view.setUint32(cursor, nameBytes.length, true);
-		cursor += 4;
-
-		u8.set(nameBytes, cursor);
-		cursor += nameBytes.length;
-
-		view.setUint32(cursor, payloadOffset, true);
-		cursor += 4;
-
-		view.setUint32(cursor, f.data.length, true);
-		cursor += 4;
-
-		u8.set(f.data, payloadOffset);
-		payloadOffset += f.data.length;
-	}
-
-	return buffer;
+	for (const file of files) out.push(...file.data);
+	return new Uint8Array(out).buffer;
 }
+
+const fakeVideo = new Uint8Array([
+	0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
+]);
+const projectJson = new TextEncoder().encode('{"title":"Anime Wallpaper"}');
 
 describe("pkgToMp4Engine", () => {
 	it("probes successfully", async () => {
 		expect(await pkgToMp4Engine.probe()).toBe(true);
 	});
 
-	it("extracts the embedded MP4 video from a PKGV0001 package", async () => {
-		const fakeVideo = new Uint8Array([
-			0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70,
-		]);
-		const fakeJson = new TextEncoder().encode('{"title":"Anime Wallpaper"}');
+	it.each(["PKGV0001", "PKGV0002", "PKGV0019", "PKGV0022"])(
+		"extracts the MP4 from a %s package",
+		async (magic) => {
+			const pkg = buildPkg(
+				[
+					{ name: "project.json", data: projectJson },
+					{ name: "materials/video.mp4", data: fakeVideo },
+				],
+				magic,
+			);
+			const output = await pkgToMp4Engine.run(pkg, {}, () => {});
+			expect(new Uint8Array(output)).toEqual(fakeVideo);
+		},
+	);
 
-		const pkg = buildSyntheticPkg([
-			{ name: "project.json", data: fakeJson },
-			{ name: "video.mp4", data: fakeVideo },
-		]);
-
-		const output = await pkgToMp4Engine.run(pkg, {}, () => {});
-		expect(new Uint8Array(output)).toEqual(fakeVideo);
-	});
-
-	it("rejects non-PKGV files", async () => {
+	it("rejects non-PKGV files as UNSUPPORTED_INPUT, without garbled bytes in the message", async () => {
 		const badBytes = new TextEncoder().encode("NOT_A_PKG_FILE_AT_ALL");
+		const error = await pkgToMp4Engine
+			.run(badBytes.buffer as ArrayBuffer, {}, () => {})
+			.catch((e: unknown) => e);
+		expect(error).toMatchObject({
+			code: "UNSUPPORTED_INPUT",
+			message: expect.stringMatching(/not a Wallpaper Engine package/),
+		});
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: asserting their absence
+		expect((error as Error).message).not.toMatch(/[\u0000-\u001f]/);
+
+		const wrongMagic = buildPkg([], "PKGX0001");
 		await expect(
-			pkgToMp4Engine.run(badBytes.buffer, {}, () => {}),
-		).rejects.toThrow(/not a valid Wallpaper Engine package/i);
+			pkgToMp4Engine.run(wrongMagic, {}, () => {}),
+		).rejects.toMatchObject({ code: "UNSUPPORTED_INPUT" });
 	});
 
-	it("rejects packages without an MP4 video stream", async () => {
-		const sceneOnly = buildSyntheticPkg([
+	it("rejects packages without an MP4 as UNSUPPORTED_INPUT", async () => {
+		const sceneOnly = buildPkg([
 			{ name: "scene.json", data: new Uint8Array([1, 2, 3]) },
 		]);
+		await expect(
+			pkgToMp4Engine.run(sceneOnly, {}, () => {}),
+		).rejects.toMatchObject({
+			code: "UNSUPPORTED_INPUT",
+			message: expect.stringMatching(/contains no MP4 video/),
+		});
+	});
 
-		await expect(pkgToMp4Engine.run(sceneOnly, {}, () => {})).rejects.toThrow(
-			/no MP4 video stream found/i,
+	it("rejects a truncated package as CORRUPT_INPUT", async () => {
+		const full = new Uint8Array(
+			buildPkg([
+				{ name: "project.json", data: projectJson },
+				{ name: "video.mp4", data: fakeVideo },
+			]),
 		);
+		await expect(
+			pkgToMp4Engine.run(full.slice(0, full.length - 4).buffer, {}, () => {}),
+		).rejects.toMatchObject({ code: "CORRUPT_INPUT" });
+		await expect(
+			pkgToMp4Engine.run(full.slice(0, 30).buffer, {}, () => {}),
+		).rejects.toMatchObject({ code: "CORRUPT_INPUT" });
 	});
 });

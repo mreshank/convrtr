@@ -31,9 +31,40 @@ export type PoolOutcome<T> =
 export function resolveConcurrency(
 	hardwareConcurrency: number | undefined,
 	cap = 8,
+	deviceMemoryGb?: number,
 ): number {
 	const cores = hardwareConcurrency ?? 4;
-	return Math.max(1, Math.min(cores - 1, cap));
+	return Math.max(1, Math.min(cores - 1, cap, memoryCap(deviceMemoryGb)));
+}
+
+/**
+ * Jobs a device's RAM can hold at once. Core count alone said a 4 GB phone
+ * with 8 cores should run 7 WASM codecs side by side; on such phones the
+ * AVIF encoder (which also spawns its own threads) failed batch after batch
+ * with "Encoding error." / "exit(1)" while desktops never did.
+ *
+ * `navigator.deviceMemory` is rounded and capped at 8, so 8 means "plenty"
+ * and leaves the core-based limit alone. Below that, one job per 2 GB.
+ * Unknown (Safari, Firefox) also leaves it alone.
+ */
+function memoryCap(deviceMemoryGb: number | undefined): number {
+	if (
+		typeof deviceMemoryGb !== "number" ||
+		!Number.isFinite(deviceMemoryGb) ||
+		deviceMemoryGb <= 0 ||
+		deviceMemoryGb >= 8
+	) {
+		return Number.POSITIVE_INFINITY;
+	}
+	return Math.max(1, Math.floor(deviceMemoryGb / 2));
+}
+
+/** `navigator.deviceMemory` where the browser exposes it (Chromium). */
+export function readDeviceMemoryGb(): number | undefined {
+	if (typeof navigator === "undefined") return undefined;
+	const value = (navigator as Navigator & { deviceMemory?: unknown })
+		.deviceMemory;
+	return typeof value === "number" ? value : undefined;
 }
 
 /**

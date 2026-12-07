@@ -1,6 +1,7 @@
 import { selectEngine } from "@/core/engines";
 import { supportsCombining, supportsStreaming } from "@/core/engines/types";
 import { createFileSink } from "@/core/io/sink";
+import { errorCodeOf } from "./input-error";
 import type { AnyJobRequest, JobEvent } from "./protocol";
 import { runStreamingConversion } from "./stream-runner";
 
@@ -115,7 +116,7 @@ self.onmessage = async (event: MessageEvent<AnyJobRequest>) => {
 		post({
 			type: "error",
 			id,
-			code: "ENGINE_FAILURE",
+			code: errorCodeOf(error),
 			message: describeFailure(error),
 		});
 	}
